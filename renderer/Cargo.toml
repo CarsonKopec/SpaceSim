@@ -1,0 +1,12 @@
+[package]
+name = "spacesim-renderer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+barnes-hut-core = { path = ".." }
+bevy = "0.19.0"
+
+[[bin]]
+name = "spacesim"
+path = "src/main.rs"

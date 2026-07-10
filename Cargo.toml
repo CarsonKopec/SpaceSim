@@ -1,3 +1,6 @@
+[workspace]
+members = ["renderer"]
+
 [package]
 name = "barnes-hut-core"
 version = "0.1.0"
@@ -27,4 +30,13 @@ rand = "0.8"
 
 [profile.release]
 lto = true
+opt-level = 3
+
+# Bevy (in the `renderer` crate) is unusably slow in a fully-unoptimized debug
+# build. Optimize dependencies — compiled once — while keeping this workspace's
+# own code quick to rebuild. Standard Bevy recommendation.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
 opt-level = 3
