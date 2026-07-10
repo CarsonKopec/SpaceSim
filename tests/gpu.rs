@@ -1,0 +1,80 @@
+// GPU tests, only compiled with `--features gpu`. They skip gracefully (pass
+// with a printed note) when no GPU adapter is available, so they don't fail on
+// headless CI while still validating real hardware when it's present.
+#![cfg(feature = "gpu")]
+
+use barnes_hut_core::{Body, DVec3, GpuContext};
+
+fn cpu_direct(bodies: &[Body], softening: f64, g: f64) -> Vec<DVec3> {
+    bodies
+        .iter()
+        .enumerate()
+        .map(|(i, bi)| {
+            let mut a = DVec3::ZERO;
+            for (j, bj) in bodies.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let r = bj.pos - bi.pos;
+                let d2 = r.length_squared() + softening * softening;
+                a += r * (g * bj.mass / (d2 * d2.sqrt()));
+            }
+            a
+        })
+        .collect()
+}
+
+#[test]
+fn gpu_direct_matches_cpu_within_f32_precision() {
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("no GPU adapter ({e}); skipping GPU test");
+            return;
+        }
+    };
+
+    let (softening, g) = (1e-2, 1.0);
+    let mut s = 999u64;
+    let mut rnd = || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((s >> 33) as f64 / (1u64 << 31) as f64) - 1.0
+    };
+    let bodies: Vec<Body> = (0..1500)
+        .map(|_| {
+            Body::new(
+                DVec3::new(rnd() * 200.0, rnd() * 200.0, rnd() * 200.0),
+                DVec3::ZERO,
+                (rnd() + 1.5) * 3.0,
+            )
+        })
+        .collect();
+
+    let gpu = ctx.accelerations(&bodies, softening, g);
+    let cpu = cpu_direct(&bodies, softening, g);
+    assert_eq!(gpu.len(), cpu.len());
+
+    let mut max_rel = 0.0f64;
+    for (a, b) in gpu.iter().zip(cpu.iter()) {
+        assert!(a.is_finite(), "GPU produced a non-finite acceleration");
+        max_rel = max_rel.max((*a - *b).length() / b.length().max(1e-6));
+    }
+    // f32 accumulation over ~1500 terms: expect ~1e-4, allow generous margin.
+    assert!(
+        max_rel < 5e-3,
+        "GPU f32 result should track CPU f64 to ~f32 precision, got max rel err {max_rel}"
+    );
+}
+
+#[test]
+fn gpu_handles_empty_and_single() {
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    assert!(ctx.accelerations(&[], 1e-2, 1.0).is_empty());
+    let one = vec![Body::new(DVec3::ZERO, DVec3::ZERO, 5.0)];
+    let a = ctx.accelerations(&one, 1e-2, 1.0);
+    assert_eq!(a.len(), 1);
+    assert!(a[0].length() < 1e-6, "a lone body feels no force");
+}

@@ -1,0 +1,30 @@
+[package]
+name = "barnes-hut-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+glam = "0.29"
+rayon = { version = "1", optional = true }
+# GPU path (roadmap #5) — heavy, so strictly opt-in behind the `gpu` feature.
+wgpu = { version = "22", optional = true }
+pollster = { version = "0.3", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+
+[features]
+# On by default because parallel force evaluation is the single biggest win
+# for this crate (see README roadmap #1). Consumers that want the
+# dependency-light build (e.g. a wasm renderer or a single-threaded RL worker)
+# can opt out with `default-features = false`.
+default = ["parallel"]
+parallel = ["dep:rayon"]
+# GPU direct-summation via a wgpu compute shader. Off by default; pulls in the
+# wgpu stack only when explicitly enabled.
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[dev-dependencies]
+rand = "0.8"
+
+[profile.release]
+lto = true
+opt-level = 3
