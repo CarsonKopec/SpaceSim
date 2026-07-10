@@ -17,7 +17,7 @@
 // resource/component set); that's idiomatic here, not a smell.
 #![allow(clippy::too_many_arguments)]
 
-use barnes_hut_core::{merge_within, step_block, total_energy, Body, DVec3, Octree};
+use barnes_hut_core::{merge_within, step_block, total_energy, Body, DVec3, GpuContext, Octree};
 use bevy::camera::Hdr;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
@@ -71,6 +71,7 @@ struct Controls {
     paused: bool,
     merging: bool,
     trails: bool,
+    gpu: bool,
     steps_per_frame: u32,
     single_step: bool,
 }
@@ -81,10 +82,21 @@ impl Default for Controls {
             paused: false,
             merging: false,
             trails: true,
+            gpu: false,
             steps_per_frame: 1,
             single_step: false,
         }
     }
+}
+
+/// GPU stepping context (the core's wgpu direct-summation path) plus a cache of
+/// the last acceleration, so leapfrog reuses one force evaluation per step.
+/// `ctx` is `None` when no GPU adapter is available — the app then falls back
+/// to CPU stepping.
+#[derive(Resource, Default)]
+struct GpuStepper {
+    ctx: Option<GpuContext>,
+    acc: Vec<DVec3>,
 }
 
 /// Currently selected body index (from left-click picking), if any.
@@ -178,7 +190,12 @@ fn main() {
         .add_plugins(FrameTimeDiagnosticsPlugin::default())
         .insert_resource(ClearColor(Color::srgb(0.005, 0.005, 0.02)))
         .init_resource::<OrbitCamera>()
-        .init_resource::<Controls>()
+        // `SPACESIM_GPU=1` starts in GPU stepping mode (for headless perf runs);
+        // it still falls back to CPU if no adapter is found.
+        .insert_resource(Controls {
+            gpu: std::env::var("SPACESIM_GPU").is_ok(),
+            ..default()
+        })
         .init_resource::<Selection>()
         .init_resource::<Focus>()
         .init_resource::<SpawnDrag>()
@@ -252,6 +269,17 @@ fn setup(
     commands.insert_resource(Ship {
         body: init_ship(),
         thrust: DVec3::ZERO,
+    });
+
+    // GPU stepping context (falls back to CPU if no adapter).
+    let gpu = GpuContext::new();
+    match &gpu {
+        Ok(c) => info!("GPU stepping available: {}", c.adapter_name()),
+        Err(e) => warn!("GPU stepping unavailable ({e}); CPU only"),
+    }
+    commands.insert_resource(GpuStepper {
+        ctx: gpu.ok(),
+        acc: Vec::new(),
     });
 
     spawn_starfield(&mut commands, &mut meshes, &mut materials);
@@ -384,9 +412,14 @@ fn handle_input(
     mut selection: ResMut<Selection>,
     mut needs: ResMut<NeedsRespawn>,
     mut cons: ResMut<Conservation>,
+    mut stepper: ResMut<GpuStepper>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
         controls.paused = !controls.paused;
+    }
+    if keys.just_pressed(KeyCode::KeyG) && stepper.ctx.is_some() {
+        controls.gpu = !controls.gpu;
+        stepper.acc.clear();
     }
     if keys.just_pressed(KeyCode::Period) {
         controls.single_step = true;
@@ -430,6 +463,7 @@ fn handle_input(
         ship.thrust = DVec3::ZERO;
         selection.0 = None;
         needs.0 = true;
+        stepper.acc.clear();
         // New baseline for the conservation readout.
         let (e0, p0) = energy_momentum(&sim.bodies);
         *cons = Conservation {
@@ -498,30 +532,34 @@ fn control_ship(
 }
 
 /// Advances the simulation (unless paused), applies ship thrust + gravity, and
-/// optionally merges colliding bodies.
+/// optionally merges colliding bodies. Uses either the CPU block-timestep
+/// integrator or GPU direct-summation leapfrog depending on `controls.gpu`.
 fn step_simulation(
     mut sim: ResMut<Simulation>,
     mut ship: ResMut<Ship>,
     mut controls: ResMut<Controls>,
     mut needs: ResMut<NeedsRespawn>,
+    mut stepper: ResMut<GpuStepper>,
 ) {
     let n = if controls.paused {
-        if controls.single_step {
-            1
-        } else {
-            0
-        }
+        u32::from(controls.single_step)
     } else {
         controls.steps_per_frame
     };
     controls.single_step = false;
+    let use_gpu = controls.gpu && stepper.ctx.is_some();
 
     for _ in 0..n {
-        step_block(&mut sim.bodies, DT, 4, 0.2, THETA, SOFTENING, G);
+        if use_gpu {
+            gpu_step(&mut sim.bodies, &mut stepper);
+        } else {
+            step_block(&mut sim.bodies, DT, 4, 0.2, THETA, SOFTENING, G);
+        }
         if controls.merging {
             let removed = merge_within(&mut sim.bodies, MERGE_DISTANCE);
             if removed > 0 {
                 needs.0 = true;
+                stepper.acc.clear();
             }
         }
         // Integrate the ship against the current galaxy (semi-implicit Euler,
@@ -533,6 +571,28 @@ fn step_simulation(
         b.vel += a * DT;
         b.pos += b.vel * DT;
         ship.body = b;
+    }
+}
+
+/// One velocity-Verlet (KDK leapfrog) step using GPU direct-summation forces.
+/// The cached acceleration lets each step do a single GPU force evaluation.
+fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
+    let ctx = stepper.ctx.as_ref().expect("gpu_step called without a context");
+    if stepper.acc.len() != bodies.len() {
+        stepper.acc = ctx.accelerations(bodies, SOFTENING, G);
+    }
+    // Kick (half), using the force from the end of the previous step.
+    for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
+        b.vel += *a * (0.5 * DT);
+    }
+    // Drift.
+    for b in bodies.iter_mut() {
+        b.pos += b.vel * DT;
+    }
+    // New forces, then the closing half-kick (and carry them to next step).
+    stepper.acc = ctx.accelerations(bodies, SOFTENING, G);
+    for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
+        b.vel += *a * (0.5 * DT);
     }
 }
 
@@ -774,6 +834,7 @@ fn update_hud(
     if controls.trails {
         flags.push_str("TRAILS  ");
     }
+    flags.push_str(if controls.gpu { "GPU  " } else { "CPU  " });
     flags.push_str(&format!("x{}", controls.steps_per_frame));
 
     if let Ok(mut text) = q.single_mut() {
@@ -783,7 +844,7 @@ fn update_hud(
              {energy_str}   |momentum| drift {p_drift:.2}\n{sel}\n\
              [drag] orbit  [scroll] zoom  [click] select  [R-drag] spawn\n\
              [WASD] fly  [Space] pause  [.] step  [ [ / ] ] speed  [F] focus\n\
-             [M] merge  [T] trails  [R] reset  [1] galaxy [2] collide [3] solar [4] 3-body",
+             [M] merge  [T] trails  [G] gpu/cpu  [R] reset  [1] galaxy [2] collide [3] solar [4] 3-body",
             sim.bodies.len(),
             scenario.0,
             ship.body.vel.length(),
