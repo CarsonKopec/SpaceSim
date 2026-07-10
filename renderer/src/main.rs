@@ -17,7 +17,7 @@
 // resource/component set); that's idiomatic here, not a smell.
 #![allow(clippy::too_many_arguments)]
 
-use barnes_hut_core::{merge_within, step_block, Body, DVec3, Octree};
+use barnes_hut_core::{merge_within, step_block, total_energy, Body, DVec3, Octree};
 use bevy::camera::Hdr;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
@@ -41,6 +41,12 @@ const MAX_STEPS_PER_FRAME: u32 = 8;
 
 // Rendering.
 const TRAIL_LEN: usize = 14;
+/// Above this body count the O(n^2) energy readout is skipped (momentum, O(n),
+/// still shows) so the HUD never becomes the bottleneck at scale.
+const CONSERVATION_MAX_N: usize = 6000;
+/// Above this body count trails are auto-suppressed: thousands of gizmo
+/// linestrips are both a big per-frame cost and visual mush at that density.
+const TRAIL_MAX_N: usize = 4000;
 const SPEED_COLOR_MAX: f64 = 80.0;
 const SPEED_BUCKETS: usize = 32;
 
@@ -101,6 +107,18 @@ struct SpawnDrag(Option<Vec3>);
 /// Which initial condition is active.
 #[derive(Resource)]
 struct Scenario(u8);
+
+/// Live conservation tracking: the total energy and momentum of the body
+/// system at the last baseline (scenario load / reset), and the most recent
+/// sampled values, so the HUD can show drift. Merges and spawns intentionally
+/// count as drift — they really do change the system.
+#[derive(Resource, Default)]
+struct Conservation {
+    e0: f64,
+    p0: DVec3,
+    e: f64,
+    p: DVec3,
+}
 
 /// Request a full rebuild of body entities (after reset / scenario switch /
 /// merge / spawn that changed the body list).
@@ -179,8 +197,10 @@ fn main() {
                 spawn_body,
                 draw_overlays,
                 update_camera,
+                update_conservation,
                 update_hud,
                 maybe_exit,
+                log_perf,
             )
                 .chain(),
         )
@@ -220,12 +240,21 @@ fn setup(
 
     let bodies = make_scenario(scenario.0);
     spawn_bodies(&mut commands, &palette, &bodies);
+    let (e0, p0) = energy_momentum(&bodies);
+    commands.insert_resource(Conservation {
+        e0,
+        p0,
+        e: e0,
+        p: p0,
+    });
     commands.insert_resource(Simulation { bodies });
     commands.insert_resource(palette);
     commands.insert_resource(Ship {
         body: init_ship(),
         thrust: DVec3::ZERO,
     });
+
+    spawn_starfield(&mut commands, &mut meshes, &mut materials);
 
     // Ship entity: a bright green sphere.
     let ship_mat = materials.add(StandardMaterial {
@@ -250,7 +279,17 @@ fn setup(
         Transform::from_xyz(0.0, 0.0, 0.0),
     ));
 
-    commands.spawn((Camera3d::default(), Hdr, Bloom::NATURAL, Transform::default()));
+    commands.spawn((
+        Camera3d::default(),
+        Hdr,
+        Bloom::NATURAL,
+        // Extend the far plane so the distant starfield isn't clipped.
+        Projection::from(PerspectiveProjection {
+            far: 8000.0,
+            ..default()
+        }),
+        Transform::default(),
+    ));
 
     commands.spawn((
         Text::new(""),
@@ -269,21 +308,64 @@ fn setup(
     ));
 }
 
+/// Scatters a static field of distant emissive "stars" as a backdrop. They
+/// never move or update, and share one mesh + a few materials, so they batch
+/// into almost nothing.
+fn spawn_starfield(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let mesh = meshes.add(Sphere::new(2.0).mesh().ico(1).unwrap());
+    let mats: Vec<Handle<StandardMaterial>> = [
+        (1.0, 1.0, 1.1),
+        (0.7, 0.8, 1.2),
+        (1.2, 1.0, 0.7),
+    ]
+    .iter()
+    .map(|&(r, g, b)| {
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(0.9, 0.9, 1.0),
+            emissive: LinearRgba::rgb(r, g, b),
+            unlit: true,
+            ..default()
+        })
+    })
+    .collect();
+
+    let mut rng = Rng::new(0x00da_7a5e);
+    for _ in 0..1500 {
+        // Uniform direction on the sphere.
+        let z = rng.f64() * 2.0 - 1.0;
+        let a = rng.f64() * std::f64::consts::TAU;
+        let rxy = (1.0 - z * z).sqrt();
+        let dir = Vec3::new((rxy * a.cos()) as f32, z as f32, (rxy * a.sin()) as f32);
+        let dist = 1400.0 + rng.f64() as f32 * 500.0;
+        let mat = mats[(rng.f64() * mats.len() as f64) as usize % mats.len()].clone();
+        commands.spawn((
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(mat),
+            Transform::from_translation(dir * dist).with_scale(Vec3::splat(0.6 + rng.f64() as f32)),
+        ));
+    }
+}
+
 fn spawn_bodies(commands: &mut Commands, palette: &Palette, bodies: &[Body]) {
     for (i, b) in bodies.iter().enumerate() {
         let color = speed_color(b.vel.length());
-        let (mesh, mat) = if b.mass >= CORE_MASS_THRESHOLD {
-            (palette.core_mesh.clone(), palette.core_mat.clone())
+        let (mesh, mat, scale) = if b.mass >= CORE_MASS_THRESHOLD {
+            (palette.core_mesh.clone(), palette.core_mat.clone(), 1.0)
         } else {
             (
                 palette.star_mesh.clone(),
                 palette.speed_mats[speed_bucket(b.vel.length())].clone(),
+                body_scale(b.mass),
             )
         };
         commands.spawn((
             Mesh3d(mesh),
             MeshMaterial3d(mat),
-            Transform::from_translation(dvec_to_vec3(b.pos)),
+            Transform::from_translation(dvec_to_vec3(b.pos)).with_scale(Vec3::splat(scale)),
             BodyEntity(i),
             Trail(VecDeque::with_capacity(TRAIL_LEN)),
             TrailColor(color),
@@ -301,6 +383,7 @@ fn handle_input(
     mut focus: ResMut<Focus>,
     mut selection: ResMut<Selection>,
     mut needs: ResMut<NeedsRespawn>,
+    mut cons: ResMut<Conservation>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
         controls.paused = !controls.paused;
@@ -347,7 +430,29 @@ fn handle_input(
         ship.thrust = DVec3::ZERO;
         selection.0 = None;
         needs.0 = true;
+        // New baseline for the conservation readout.
+        let (e0, p0) = energy_momentum(&sim.bodies);
+        *cons = Conservation {
+            e0,
+            p0,
+            e: e0,
+            p: p0,
+        };
     }
+}
+
+/// Samples total energy and momentum periodically (it's O(n^2), so not every
+/// frame) for the conservation HUD.
+fn update_conservation(sim: Res<Simulation>, mut cons: ResMut<Conservation>, mut frame: Local<u32>) {
+    *frame = frame.wrapping_add(1);
+    // Energy is O(n^2); skip it above a threshold so the readout never becomes
+    // the bottleneck (momentum is O(n) and stays cheap).
+    if !(*frame).is_multiple_of(15) || sim.bodies.len() > CONSERVATION_MAX_N {
+        return;
+    }
+    let (e, p) = energy_momentum(&sim.bodies);
+    cons.e = e;
+    cons.p = p;
 }
 
 /// Reads WASD and turns it into a camera-relative thrust vector in the disk
@@ -462,7 +567,7 @@ fn sync_transforms(
         };
         let p = dvec_to_vec3(b.pos);
         tf.translation = p;
-        if controls.trails {
+        if controls.trails && sim.bodies.len() <= TRAIL_MAX_N {
             trail.0.push_back(p);
             while trail.0.len() > TRAIL_LEN {
                 trail.0.pop_front();
@@ -548,7 +653,7 @@ fn draw_overlays(
     trails: Query<(&Trail, &TrailColor)>,
     mut gizmos: Gizmos,
 ) {
-    if controls.trails {
+    if controls.trails && sim.bodies.len() <= TRAIL_MAX_N {
         for (trail, color) in &trails {
             if trail.0.len() < 2 {
                 continue;
@@ -627,12 +732,24 @@ fn update_hud(
     scenario: Res<Scenario>,
     focus: Res<Focus>,
     selection: Res<Selection>,
+    cons: Res<Conservation>,
     mut q: Query<&mut Text, With<HudText>>,
 ) {
     let fps = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
+    let p_drift = (cons.p - cons.p0).length();
+    let energy_str = if sim.bodies.len() > CONSERVATION_MAX_N {
+        "energy drift n/a (N large)".to_string()
+    } else {
+        let e_drift = if cons.e0.abs() > 1e-9 {
+            (cons.e - cons.e0) / cons.e0.abs() * 100.0
+        } else {
+            0.0
+        };
+        format!("energy drift {e_drift:+.2}%")
+    };
     let focus_name = match *focus {
         Focus::Origin => "origin",
         Focus::Ship => "ship",
@@ -662,7 +779,8 @@ fn update_hud(
     if let Ok(mut text) = q.single_mut() {
         text.0 = format!(
             "FPS {fps:.0}   bodies {}   scenario {}   focus {focus_name}\n\
-             ship speed {:.1}   {flags}\n{sel}\n\
+             ship speed {:.1}   {flags}\n\
+             {energy_str}   |momentum| drift {p_drift:.2}\n{sel}\n\
              [drag] orbit  [scroll] zoom  [click] select  [R-drag] spawn\n\
              [WASD] fly  [Space] pause  [.] step  [ [ / ] ] speed  [F] focus\n\
              [M] merge  [T] trails  [R] reset  [1] galaxy [2] collide [3] solar [4] 3-body",
@@ -682,6 +800,23 @@ fn maybe_exit(mut frames: Local<u32>, mut exits: MessageWriter<AppExit>) {
             }
         }
     }
+}
+
+/// Prints average FPS every 60 frames when `SPACESIM_LOG_PERF` is set — used to
+/// measure how the renderer scales with body count.
+fn log_perf(diagnostics: Res<DiagnosticsStore>, sim: Res<Simulation>, mut frames: Local<u32>) {
+    if std::env::var("SPACESIM_LOG_PERF").is_err() {
+        return;
+    }
+    *frames += 1;
+    if !(*frames).is_multiple_of(60) {
+        return;
+    }
+    let fps = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FPS)
+        .and_then(|d| d.average())
+        .unwrap_or(0.0);
+    println!("[perf] N={} frame={} avg_fps={:.1}", sim.bodies.len(), *frames, fps);
 }
 
 // --- Cursor / ray helpers ---------------------------------------------------
@@ -737,13 +872,19 @@ struct GalaxySpec {
 fn make_galaxy() -> Vec<Body> {
     let mut rng = Rng::new(0x5eed_1234);
     let mut bodies = Vec::new();
+    // `SPACESIM_N` overrides the disk size — handy for measuring how the
+    // renderer scales with body count.
+    let n = std::env::var("SPACESIM_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1500);
     add_galaxy(
         &mut bodies,
         &mut rng,
         GalaxySpec {
             center: DVec3::ZERO,
             bulk: DVec3::ZERO,
-            n: 1500,
+            n,
             central_mass: 20_000.0,
             inner: 6.0,
             outer: 60.0,
@@ -842,6 +983,22 @@ fn dvec_to_vec3(p: DVec3) -> Vec3 {
     Vec3::new(p.x as f32, p.y as f32, p.z as f32)
 }
 
+/// Visual radius multiplier from mass (roughly volume ∝ mass), clamped so the
+/// tiny disk motes stay visible and the big spawned bodies don't dominate.
+fn body_scale(mass: f64) -> f32 {
+    ((mass.max(0.2)).cbrt() as f32 * 0.9).clamp(0.5, 6.0)
+}
+
+/// Total energy and momentum of the body system, for the conservation HUD.
+fn energy_momentum(bodies: &[Body]) -> (f64, DVec3) {
+    let e = total_energy(bodies, SOFTENING, G);
+    let p = bodies
+        .iter()
+        .map(|b| b.vel * b.mass)
+        .fold(DVec3::ZERO, |a, x| a + x);
+    (e, p)
+}
+
 fn speed_bucket(speed: f64) -> usize {
     let t = (speed / SPEED_COLOR_MAX).clamp(0.0, 1.0);
     ((t * (SPEED_BUCKETS - 1) as f64).round() as usize).min(SPEED_BUCKETS - 1)
@@ -900,5 +1057,18 @@ mod tests {
         let s = init_ship();
         assert!(s.pos.is_finite() && s.vel.is_finite());
         assert!(s.vel.length() > 0.0, "ship should start with orbital motion");
+    }
+
+    #[test]
+    fn body_scale_is_clamped_and_monotonic() {
+        assert!((0.5..=6.0).contains(&body_scale(0.01)));
+        assert!((0.5..=6.0).contains(&body_scale(1e9)));
+        assert!(body_scale(100.0) > body_scale(1.0));
+    }
+
+    #[test]
+    fn conservation_baseline_is_finite() {
+        let (e, p) = energy_momentum(&make_scenario(1));
+        assert!(e.is_finite() && p.is_finite());
     }
 }
