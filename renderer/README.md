@@ -33,6 +33,7 @@ Interact
 
 Simulation
 - **Space** pause · **.** single-step · **[** / **]** slower / faster (steps per frame)
+- **G** toggle GPU stepping (GPU direct-summation vs CPU block timesteps)
 - **M** toggle merging (bodies coalesce, conserving mass & momentum via
   `merge_within`) · **T** toggle trails · **R** reset
 - **1** galaxy · **2** two-galaxy collision · **3** solar system · **4** three-body
@@ -44,26 +45,36 @@ jumps when bodies merge; momentum stays put).
 
 ## Scaling
 
-Measured on an RTX 4060 Ti, single galaxy, all features on:
+Measured on an RTX 4060 Ti, single galaxy. **Press G** to switch the sim
+between CPU block timesteps and GPU direct-summation stepping:
 
-| bodies | ~FPS |
-|-------:|-----:|
-| 1500   | 86   |
-| 5000   | 41   |
-| 10000  | 24   |
-| 25000  | 9    |
+| bodies | CPU FPS | GPU FPS |
+|-------:|--------:|--------:|
+| 20000  | ~12     | 56      |
+| 50000  | ~5      | 30      |
+| 100000 | ~2      | 10      |
 
-Real-time (~60 FPS) holds to roughly 4k bodies. Past that the **CPU
-simulation** (`step_block`), not rendering, is the bottleneck — the renderer
-can draw more bodies than the core can step in real time. Two safeguards keep
-the app responsive at scale: trails auto-suppress above 4k bodies (they're
-visual mush at that density anyway), and the O(n²) energy readout is skipped
+GPU stepping makes **~50k bodies interactive** — a 5–6× lift, because the force
+evaluation moves off the CPU. It's a separate wgpu instance from Bevy's; the two
+coexist fine on one GPU. (`SPACESIM_GPU=1` starts in GPU mode.)
+
+Two honest findings from measuring this:
+
+- **Past ~50k the GPU force eval is the bottleneck, not rendering.** The GPU
+  kernel is O(n²) direct summation; at 100k that's ~63 ms/step on its own.
+  Real-time beyond 50k would need a *GPU Barnes-Hut* (O(n log n)) kernel — a
+  much larger piece of work than this.
+- **Instancing didn't help FPS.** Above `POINT_CLOUD_N` (50k) the renderer draws
+  bodies as a single updated point-cloud mesh instead of one ECS entity each.
+  This was expected to raise the render ceiling, but since physics is the limit,
+  it made no FPS difference (spheres are actually a touch faster in the
+  interactive range). Its real value is ECS/memory footprint — one entity
+  instead of 100k+ — which is what lets 100k–200k run at all without an entity
+  explosion. Below 50k the nicer bloom-lit spheres are used.
+
+Lower-cost safeguards that do help responsiveness: trails auto-suppress above
+4k bodies (visual mush at that density), and the O(n²) energy readout is skipped
 above 6k (momentum, O(n), still shows).
-
-Pushing to 50k–100k in real time is future work on two fronts: step the sim on
-the **GPU** (the core already has a `gpu` direct-summation feature) and draw the
-bodies with a **custom instanced-rendering pipeline** (one instance buffer
-instead of one ECS entity per body).
 
 ## Tuning
 
@@ -76,6 +87,7 @@ finely than the slow outer bodies.
 ## Environment knobs (diagnostics)
 
 - `SPACESIM_N=<n>` — override the galaxy body count (scenario 1), for exploring scale.
+- `SPACESIM_GPU=1` — start in GPU stepping mode (falls back to CPU if no adapter).
 - `SPACESIM_LOG_PERF=1` — print average FPS every 60 frames to stdout.
 - `SPACESIM_MAX_FRAMES=<n>` — exit after `n` frames instead of running until the
   window is closed (used for headless smoke-testing).

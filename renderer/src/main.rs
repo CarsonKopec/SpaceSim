@@ -13,14 +13,16 @@
 //!   F cycle camera focus (origin → ship → selected)
 //!   M merge · T trails · R reset · 1/2/3/4 scenarios
 
-// Bevy systems routinely take more than seven parameters (one per queried
-// resource/component set); that's idiomatic here, not a smell.
-#![allow(clippy::too_many_arguments)]
+// Bevy systems routinely take many parameters and use nested query filter
+// types; both are idiomatic here, not smells.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use barnes_hut_core::{merge_within, step_block, total_energy, Body, DVec3, GpuContext, Octree};
+use bevy::asset::RenderAssetUsages;
 use bevy::camera::Hdr;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::text::FontSize;
@@ -47,6 +49,14 @@ const CONSERVATION_MAX_N: usize = 6000;
 /// Above this body count trails are auto-suppressed: thousands of gizmo
 /// linestrips are both a big per-frame cost and visual mush at that density.
 const TRAIL_MAX_N: usize = 4000;
+/// At or below this count bodies render as individual bloom-lit spheres; above
+/// it, they render as a single updated point cloud — one mesh instead of N ECS
+/// entities. Measured: this does *not* raise FPS (the GPU O(n²) force eval is
+/// the bottleneck at these counts, not rendering), and spheres are actually a
+/// touch faster in the interactive range — so the switch happens only past the
+/// point where per-entity ECS/memory overhead would otherwise dominate, which
+/// is what lets 100k–200k bodies run at all.
+const POINT_CLOUD_N: usize = 50_000;
 const SPEED_COLOR_MAX: f64 = 80.0;
 const SPEED_BUCKETS: usize = 32;
 
@@ -145,10 +155,15 @@ struct Palette {
     core_mesh: Handle<Mesh>,
     speed_mats: Vec<Handle<StandardMaterial>>,
     core_mat: Handle<StandardMaterial>,
+    /// Unlit, vertex-colored material for the high-N point cloud.
+    point_mat: Handle<StandardMaterial>,
 }
 
 #[derive(Component)]
 struct BodyEntity(usize);
+/// The single point-cloud entity used to render bodies at high N.
+#[derive(Component)]
+struct PointCloudEntity;
 #[derive(Component)]
 struct Trail(VecDeque<Vec3>);
 #[derive(Component)]
@@ -210,6 +225,7 @@ fn main() {
                 step_simulation,
                 respawn_bodies,
                 sync_transforms,
+                update_point_cloud,
                 pick_body,
                 spawn_body,
                 draw_overlays,
@@ -248,15 +264,21 @@ fn setup(
         emissive: LinearRgba::rgb(6.0, 4.5, 2.0),
         ..default()
     });
+    let point_mat = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        unlit: true,
+        ..default()
+    });
     let palette = Palette {
         star_mesh,
         core_mesh,
         speed_mats,
         core_mat,
+        point_mat,
     };
 
     let bodies = make_scenario(scenario.0);
-    spawn_bodies(&mut commands, &palette, &bodies);
+    spawn_representation(&mut commands, &mut meshes, &palette, &bodies);
     let (e0, p0) = energy_momentum(&bodies);
     commands.insert_resource(Conservation {
         e0,
@@ -378,7 +400,25 @@ fn spawn_starfield(
     }
 }
 
-fn spawn_bodies(commands: &mut Commands, palette: &Palette, bodies: &[Body]) {
+/// Spawns the render representation for the bodies: individual spheres at low
+/// N, or a single point-cloud entity above `POINT_CLOUD_N`. The caller must
+/// have despawned any previous representation first.
+fn spawn_representation(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    palette: &Palette,
+    bodies: &[Body],
+) {
+    if bodies.len() > POINT_CLOUD_N {
+        let mesh = meshes.add(new_point_mesh(bodies));
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(palette.point_mat.clone()),
+            Transform::default(),
+            PointCloudEntity,
+        ));
+        return;
+    }
     for (i, b) in bodies.iter().enumerate() {
         let color = speed_color(b.vel.length());
         let (mesh, mat, scale) = if b.mass >= CORE_MASS_THRESHOLD {
@@ -398,6 +438,45 @@ fn spawn_bodies(commands: &mut Commands, palette: &Palette, bodies: &[Body]) {
             Trail(VecDeque::with_capacity(TRAIL_LEN)),
             TrailColor(color),
         ));
+    }
+}
+
+/// Builds a `PointList` mesh with one vertex per body, colored by speed. Only
+/// positions are rewritten each frame (see `update_point_cloud`); colors are
+/// set once here, matching the sphere path.
+fn new_point_mesh(bodies: &[Body]) -> Mesh {
+    let positions: Vec<[f32; 3]> = bodies.iter().map(|b| dvec_to_vec3(b.pos).to_array()).collect();
+    let colors: Vec<[f32; 4]> = bodies
+        .iter()
+        .map(|b| {
+            let c = speed_color(b.vel.length()).to_linear();
+            [c.red, c.green, c.blue, 1.0]
+        })
+        .collect();
+    let mut mesh = Mesh::new(PrimitiveTopology::PointList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh
+}
+
+/// Rewrites the point cloud's vertex positions from the simulation each frame.
+fn update_point_cloud(
+    sim: Res<Simulation>,
+    q: Query<&Mesh3d, With<PointCloudEntity>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let Ok(handle) = q.single() else {
+        return;
+    };
+    let Some(mut mesh) = meshes.get_mut(&handle.0) else {
+        return;
+    };
+    if let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    {
+        for (p, b) in positions.iter_mut().zip(&sim.bodies) {
+            *p = dvec_to_vec3(b.pos).to_array();
+        }
     }
 }
 
@@ -601,7 +680,8 @@ fn respawn_bodies(
     mut needs: ResMut<NeedsRespawn>,
     sim: Res<Simulation>,
     palette: Res<Palette>,
-    existing: Query<Entity, With<BodyEntity>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    existing: Query<Entity, Or<(With<BodyEntity>, With<PointCloudEntity>)>>,
 ) {
     if !needs.0 {
         return;
@@ -609,7 +689,7 @@ fn respawn_bodies(
     for e in &existing {
         commands.entity(e).despawn();
     }
-    spawn_bodies(&mut commands, &palette, &sim.bodies);
+    spawn_representation(&mut commands, &mut meshes, &palette, &sim.bodies);
     needs.0 = false;
 }
 
@@ -835,6 +915,11 @@ fn update_hud(
         flags.push_str("TRAILS  ");
     }
     flags.push_str(if controls.gpu { "GPU  " } else { "CPU  " });
+    flags.push_str(if sim.bodies.len() > POINT_CLOUD_N {
+        "points  "
+    } else {
+        "spheres  "
+    });
     flags.push_str(&format!("x{}", controls.steps_per_frame));
 
     if let Ok(mut text) = q.single_mut() {
