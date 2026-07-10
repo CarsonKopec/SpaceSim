@@ -437,6 +437,16 @@ fn make_scenario(id: u8) -> Vec<Body> {
     }
 }
 
+/// Parameters for one galaxy: a heavy central mass plus a disk of orbiters.
+struct GalaxySpec {
+    center: DVec3,
+    bulk: DVec3,
+    n: usize,
+    central_mass: f64,
+    inner: f64,
+    outer: f64,
+}
+
 /// A single galaxy centered at the origin, at rest.
 fn make_galaxy() -> Vec<Body> {
     let mut rng = Rng::new(0x5eed_1234);
@@ -444,12 +454,14 @@ fn make_galaxy() -> Vec<Body> {
     add_galaxy(
         &mut bodies,
         &mut rng,
-        DVec3::ZERO,
-        DVec3::ZERO,
-        1500,
-        20_000.0,
-        6.0,
-        60.0,
+        GalaxySpec {
+            center: DVec3::ZERO,
+            bulk: DVec3::ZERO,
+            n: 1500,
+            central_mass: 20_000.0,
+            inner: 6.0,
+            outer: 60.0,
+        },
     );
     bodies
 }
@@ -462,48 +474,43 @@ fn make_collision() -> Vec<Body> {
     add_galaxy(
         &mut bodies,
         &mut rng,
-        DVec3::new(-55.0, 0.0, 6.0),
-        DVec3::new(7.0, 0.0, 0.0),
-        800,
-        12_000.0,
-        5.0,
-        38.0,
+        GalaxySpec {
+            center: DVec3::new(-55.0, 0.0, 6.0),
+            bulk: DVec3::new(7.0, 0.0, 0.0),
+            n: 800,
+            central_mass: 12_000.0,
+            inner: 5.0,
+            outer: 38.0,
+        },
     );
     add_galaxy(
         &mut bodies,
         &mut rng,
-        DVec3::new(55.0, 0.0, -6.0),
-        DVec3::new(-7.0, 0.0, 0.0),
-        800,
-        12_000.0,
-        5.0,
-        38.0,
+        GalaxySpec {
+            center: DVec3::new(55.0, 0.0, -6.0),
+            bulk: DVec3::new(-7.0, 0.0, 0.0),
+            n: 800,
+            central_mass: 12_000.0,
+            inner: 5.0,
+            outer: 38.0,
+        },
     );
     bodies
 }
 
 /// Appends a heavy central mass plus a thin disk of near-circular orbiters,
-/// all offset to `center` and given the bulk velocity `bulk`.
-fn add_galaxy(
-    bodies: &mut Vec<Body>,
-    rng: &mut Rng,
-    center: DVec3,
-    bulk: DVec3,
-    n: usize,
-    central_mass: f64,
-    inner: f64,
-    outer: f64,
-) {
-    bodies.push(Body::new(center, bulk, central_mass));
-    for _ in 1..n {
-        let r = inner + (outer - inner) * rng.f64().sqrt();
+/// all offset to `spec.center` and given the bulk velocity `spec.bulk`.
+fn add_galaxy(bodies: &mut Vec<Body>, rng: &mut Rng, spec: GalaxySpec) {
+    bodies.push(Body::new(spec.center, spec.bulk, spec.central_mass));
+    for _ in 1..spec.n {
+        let r = spec.inner + (spec.outer - spec.inner) * rng.f64().sqrt();
         let angle = rng.f64() * std::f64::consts::TAU;
         let (sa, ca) = angle.sin_cos();
         let z = (rng.f64() - 0.5) * 2.0;
-        let pos = center + DVec3::new(r * ca, z, r * sa);
+        let pos = spec.center + DVec3::new(r * ca, z, r * sa);
 
-        let v_circ = (G * central_mass / r).sqrt() * (0.9 + 0.1 * rng.f64());
-        let vel = bulk + DVec3::new(-sa * v_circ, 0.0, ca * v_circ);
+        let v_circ = (G * spec.central_mass / r).sqrt() * (0.9 + 0.1 * rng.f64());
+        let vel = spec.bulk + DVec3::new(-sa * v_circ, 0.0, ca * v_circ);
 
         let mass = 0.2 + rng.f64() * 0.8;
         bodies.push(Body::new(pos, vel, mass));
