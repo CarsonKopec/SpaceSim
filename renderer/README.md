@@ -1,9 +1,10 @@
 # spacesim-renderer
 
 An interactive [Bevy](https://bevyengine.org/) front-end for `barnes-hut-core`.
-It builds a rotating "galaxy" — a heavy central mass with a disk of orbiting
-bodies — and steps the N-body simulation live on the CPU core each frame,
-drawing every body as an emissive sphere colored by its speed.
+It steps the N-body simulation live on the CPU core each frame and draws every
+body as a bloom-lit emissive sphere colored by its speed, with motion trails, a
+HUD, and two switchable scenarios (a single rotating galaxy and a two-galaxy
+collision).
 
 The renderer is a separate workspace crate so the physics core stays
 dependency-light: nothing here leaks Bevy back into `barnes-hut-core`.
@@ -21,8 +22,17 @@ runs are quick.
 
 ## Controls
 
-- **Left-drag** — orbit the camera around the galaxy.
+- **Left-drag** — orbit the camera.
 - **Scroll** — zoom in / out.
+- **Space** — pause / resume the simulation.
+- **R** — reset the current scenario.
+- **M** — toggle merging (bodies within a small distance coalesce, conserving
+  mass and momentum via `merge_within` — watch the disk accrete into clumps).
+- **T** — toggle motion trails.
+- **1** — single galaxy. **2** — two-galaxy collision.
+
+The HUD (top-left) shows FPS, live body count, the active scenario, and the
+current toggle states.
 
 ## Tuning
 
