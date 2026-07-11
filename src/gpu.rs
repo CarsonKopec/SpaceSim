@@ -81,7 +81,7 @@ pub(crate) struct GpuNode {
 
 /// Bodies per GPU bucket leaf. Small enough that the leaf direct-sum is cheap,
 /// large enough to shrink the tree and make leaf reads coalesced.
-const BUCKET_SIZE: u32 = 32;
+const BUCKET_SIZE: u32 = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
