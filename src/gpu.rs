@@ -15,7 +15,6 @@
 //! would want camera-relative coordinates first.
 
 use crate::body::Body;
-use crate::octree::Octree;
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 use wgpu::util::DeviceExt;
@@ -403,8 +402,9 @@ impl GpuContext {
     /// several frames while bodies drift only slightly — see
     /// [`GpuContext::accelerations_cached`].
     pub fn build_bh_tree(&self, bodies: &[Body], theta: f64, softening: f64, g: f64) -> GpuBhTree {
-        let tree = Octree::build_monopole(bodies, theta, softening, g);
-        let nodes = tree.gpu_nodes(BUCKET_SIZE);
+        // Build the bucketed GPU tree directly (top-down, ~BUCKET_SIZE x fewer
+        // nodes than a full octree — the build is the dominant cost at 1M).
+        let (nodes, order) = crate::octree::build_gpu_tree(bodies, BUCKET_SIZE as usize);
         let node_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("bh-nodes"),
             contents: bytemuck::cast_slice(&nodes),
@@ -424,7 +424,7 @@ impl GpuContext {
         GpuBhTree {
             node_buf,
             params_buf,
-            order: tree.order().to_vec(),
+            order,
             n: bodies.len(),
         }
     }

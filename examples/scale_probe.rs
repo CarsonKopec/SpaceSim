@@ -42,6 +42,15 @@ fn main() {
         #[cfg(feature = "gpu")]
         {
             if let Ok(ctx) = GpuContext::new() {
+                // Time the GPU tree build (direct bucketed construction + upload).
+                ctx.build_bh_tree(&bodies, 1.5, 0.6, 1.0); // warm
+                let mut bb = f64::INFINITY;
+                for _ in 0..3 {
+                    let t = Instant::now();
+                    black_box(ctx.build_bh_tree(&bodies, 1.5, 0.6, 1.0));
+                    bb = bb.min(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                println!("           GPU tree build (bucketed) = {bb:8.1} ms");
                 // The renderer reuses one tree across frames, so the per-frame
                 // cost is a *cached* traverse, not a full build+traverse.
                 let tree = ctx.build_bh_tree(&bodies, 1.5, 0.6, 1.0);
