@@ -36,13 +36,42 @@ use std::collections::VecDeque;
 const G: f64 = 1.0;
 const SOFTENING: f64 = 0.6;
 const THETA: f64 = 0.6;
-/// Coarser opening angle for the GPU Barnes-Hut viz path: at 1M bodies a larger
-/// theta is visually indistinguishable but visits far fewer nodes per body.
+/// Coarse opening angle used by the GPU path *only at huge N*: past ~100k a
+/// larger theta is visually indistinguishable but visits far fewer nodes per
+/// body. At interactive sizes the GPU path uses the same `THETA` as the CPU so
+/// the two modes match (see `gpu_theta`).
 const GPU_THETA: f64 = 1.5;
-/// Frames the GPU Barnes-Hut tree is reused before rebuilding. The CPU build is
-/// the dominant cost at large N; bodies drift little per frame, so traversing a
-/// tree a handful of frames stale is visually fine and amortizes the build.
+/// Frames the GPU Barnes-Hut tree is reused before rebuilding, *at huge N*. The
+/// CPU build dominates there and bodies drift little per frame, so a slightly
+/// stale tree is visually fine and amortizes the build. At interactive sizes the
+/// tree is rebuilt every frame instead (see `gpu_rebuild_interval`).
 const GPU_TREE_REBUILD_INTERVAL: u32 = 16;
+/// Below this body count the GPU path drops its large-N performance
+/// compromises (coarse theta, stale-tree reuse) so it matches the CPU path:
+/// the build and a fine-theta traverse are both cheap here.
+const GPU_ACCURATE_MAX_N: usize = 100_000;
+
+/// GPU opening angle by body count: matches the CPU (`THETA`) at interactive
+/// sizes so the two modes agree; coarsens to `GPU_THETA` only past
+/// `GPU_ACCURATE_MAX_N`, where a tighter angle would be too slow.
+fn gpu_theta(n: usize) -> f64 {
+    if n <= GPU_ACCURATE_MAX_N {
+        THETA
+    } else {
+        GPU_THETA
+    }
+}
+
+/// How many frames the GPU tree is reused: rebuild every frame at interactive
+/// sizes (the build is cheap, so no staleness), amortize only past
+/// `GPU_ACCURATE_MAX_N`.
+fn gpu_rebuild_interval(n: usize) -> u32 {
+    if n <= GPU_ACCURATE_MAX_N {
+        1
+    } else {
+        GPU_TREE_REBUILD_INTERVAL
+    }
+}
 const DT: f64 = 0.02;
 const MERGE_DISTANCE: f64 = 1.0;
 const CORE_MASS_THRESHOLD: f64 = 4_000.0;
@@ -765,7 +794,10 @@ fn step_simulation(
 /// does a single GPU force eval (the cached acceleration carries over).
 fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
     // Rebuild the tree if stale, missing, or built for a different body count.
-    let stale = stepper.frames_since_build >= GPU_TREE_REBUILD_INTERVAL;
+    // Both the reuse interval and the opening angle scale with N: at interactive
+    // sizes the GPU path matches the CPU (fine theta, rebuilt every frame);
+    // past GPU_ACCURATE_MAX_N it coarsens/reuses for speed.
+    let stale = stepper.frames_since_build >= gpu_rebuild_interval(bodies.len());
     let mismatch = stepper
         .tree
         .as_ref()
@@ -776,7 +808,7 @@ fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
                 .ctx
                 .as_ref()
                 .expect("gpu_step without a context")
-                .build_bh_tree(bodies, GPU_THETA, SOFTENING, G),
+                .build_bh_tree(bodies, gpu_theta(bodies.len()), SOFTENING, G),
         );
         stepper.frames_since_build = 0;
         stepper.acc.clear();
