@@ -52,21 +52,32 @@ the GPU:
 
 | bodies | CPU (block) | GPU (Barnes-Hut) |
 |-------:|------------:|-----------------:|
-| 100k   | ~2 fps      | ~14 fps          |
-| 300k   | ~1 fps      | ~9 fps           |
-| 1M     | <1 fps      | ~3 fps           |
+| 100k   | ~2 fps      | ~40 fps          |
+| 500k   | <1 fps      | ~34 fps          |
+| 750k   | <1 fps      | ~25 fps          |
+| 1M     | <1 fps      | ~19 fps          |
 
-**1M bodies runs and is navigable** (~3 fps), loading in a couple of seconds.
-The GPU force eval was taken from ~1 fps to ~3 fps at 1M by, in order of impact:
-computing the Morton sort key once instead of on every comparison; building the
-octree subtrees in parallel (rayon); issuing the GPU queries in Morton order
-(warp coherence); and skipping the quadrupole pass the monopole GPU kernel never
-reads.
+**Real-time (30+ fps) holds to ~550k bodies; 1M runs at ~19 fps** and loads in
+a couple of seconds — up from ~1 fps where this started. The optimization arc,
+in order of impact:
 
-At 1M the remaining cost splits roughly build ~185 ms + GPU traverse ~120 ms per
-step. Both are near the tractable CPU/GPU limit here; pushing further would mean
-a *GPU tree build* or *temporal tree reuse* (reusing a slightly-stale tree across
-frames) — larger or approximate changes left as future work.
+- **O(n) Morton sort** — the key was being recomputed on every comparison.
+- **GPU Barnes-Hut traversal** — O(n log n) forces on the GPU (θ=0 still equals
+  direct summation exactly, so it stays verifiable).
+- **Temporal tree reuse** — the CPU build dominates, so the tree is rebuilt only
+  every 16 frames and traversed with current positions in between (visually fine
+  for a drifting galaxy).
+- **Leaf bucketing + direct bucketed build** — collapse ≤64-body cells into one
+  leaf that's direct-summed; build that bucketed tree top-down directly (~32×
+  fewer nodes, build 184 → ~52 ms), turning a deep memory-latency-bound walk
+  into a shallow walk plus coherent contiguous sums.
+- **Morton-ordered GPU queries**, parallel build/loops, thin LTO.
+
+At 1M the per-frame cost is now the **GPU traverse (~28 ms)** — a hard
+memory-latency floor (scattered node reads). Beating it would need a
+warp-coherent (subgroup) traversal, which portable wgpu can't express, so **30
+fps at 1M specifically is out of reach here**; it's cleared comfortably up to
+~550k.
 
 Rendering is not the bottleneck at these counts. Above `POINT_CLOUD_N` (50k) the
 renderer draws bodies as a single updated point-cloud mesh (one entity instead
