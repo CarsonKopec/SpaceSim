@@ -1,5 +1,4 @@
 use crate::body::Body;
-use crate::integrator::compute_accelerations;
 use crate::octree::Octree;
 use glam::DVec3;
 
@@ -52,6 +51,32 @@ pub fn step_block(
     softening: f64,
     g: f64,
 ) -> BlockStats {
+    // The CPU force backend: build an octree at the current positions and query
+    // the active subset against it.
+    step_block_with(bodies, dt_max, max_rung, eta, softening, |b, active| {
+        let tree = Octree::build(b, theta, softening, g);
+        accelerations_of(&tree, b, active)
+    })
+}
+
+/// Like [`step_block`], but with a caller-supplied force backend
+/// `forces(bodies, active) -> accelerations` — one acceleration per index in
+/// `active`, in order, evaluated against the bodies' *current* positions. The
+/// initial full-system evaluation is a call with `active == 0..n`.
+///
+/// This exists so a GPU (or any other) backend can drive the exact same
+/// block-timestep scheme the CPU path uses — same rung selection, same
+/// kick-drift-kick cadence — so the two modes agree to within the backends'
+/// floating-point differences. `softening` is still needed here for rung
+/// selection (it sets the acceleration→timestep scale).
+pub fn step_block_with(
+    bodies: &mut [Body],
+    dt_max: f64,
+    max_rung: u32,
+    eta: f64,
+    softening: f64,
+    mut forces: impl FnMut(&[Body], &[usize]) -> Vec<DVec3>,
+) -> BlockStats {
     let n = bodies.len();
     let mut stats = BlockStats::default();
     if n == 0 {
@@ -61,7 +86,8 @@ pub fn step_block(
     let max_rung = (max_rung as usize).min(MAX_RUNGS - 1) as u32;
 
     // 1. One full-system force evaluation to place bodies on rungs.
-    let mut acc = compute_accelerations(bodies, theta, softening, g);
+    let all: Vec<usize> = (0..n).collect();
+    let mut acc = forces(bodies, &all);
     stats.force_evals += n as u64;
 
     let mut rung = vec![0u32; n];
@@ -97,10 +123,9 @@ pub fn step_block(
             continue;
         }
 
-        // Fresh tree at the current (drifted) positions; recompute force only
-        // for the active bodies.
-        let tree = Octree::build(bodies, theta, softening, g);
-        let active_acc = accelerations_of(&tree, bodies, &active);
+        // Recompute force only for the active bodies, against their current
+        // (drifted) positions, via the caller's backend.
+        let active_acc = forces(bodies, &active);
         stats.force_evals += active.len() as u64;
 
         let is_final = step == n_sub;
