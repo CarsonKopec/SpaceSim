@@ -33,6 +33,9 @@ use std::collections::VecDeque;
 const G: f64 = 1.0;
 const SOFTENING: f64 = 0.6;
 const THETA: f64 = 0.6;
+/// Coarser opening angle for the GPU Barnes-Hut viz path: at 1M bodies a larger
+/// theta is visually indistinguishable but visits far fewer nodes per body.
+const GPU_THETA: f64 = 1.5;
 const DT: f64 = 0.02;
 const MERGE_DISTANCE: f64 = 1.0;
 const CORE_MASS_THRESHOLD: f64 = 4_000.0;
@@ -668,7 +671,7 @@ fn step_simulation(
 fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
     let ctx = stepper.ctx.as_ref().expect("gpu_step called without a context");
     if stepper.acc.len() != bodies.len() {
-        stepper.acc = ctx.accelerations_bh(bodies, THETA, SOFTENING, G);
+        stepper.acc = ctx.accelerations_bh(bodies, GPU_THETA, SOFTENING, G);
     }
     // Kick (half), using the force from the end of the previous step.
     for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
@@ -679,7 +682,7 @@ fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
         b.pos += b.vel * DT;
     }
     // New forces, then the closing half-kick (and carry them to next step).
-    stepper.acc = ctx.accelerations_bh(bodies, THETA, SOFTENING, G);
+    stepper.acc = ctx.accelerations_bh(bodies, GPU_THETA, SOFTENING, G);
     for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
         b.vel += *a * (0.5 * DT);
     }
