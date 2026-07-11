@@ -147,6 +147,30 @@ struct SpawnDrag(Option<Vec3>);
 #[derive(Resource)]
 struct Scenario(u8);
 
+/// Body count for the galaxy scenario (scenario 1), adjustable live with `-`/`=`.
+/// Seeded from `SPACESIM_N` at startup (default 1500). Changing it rebuilds the
+/// galaxy — this is how you dial the sim up toward 1M without restarting.
+#[derive(Resource)]
+struct GalaxyCount(usize);
+
+/// Discrete scale steps the `-`/`=` keys walk through. Chosen to span the
+/// interactive range (a couple thousand) up to the 1M stress test.
+const GALAXY_PRESETS: [usize; 9] = [
+    1_500, 5_000, 25_000, 50_000, 100_000, 250_000, 500_000, 750_000, 1_000_000,
+];
+
+/// Next preset above (or below) `current`. Works even when `current` isn't an
+/// exact preset (e.g. a custom `SPACESIM_N`): jumps to the nearest step in the
+/// requested direction, and stays put at the ends.
+fn step_galaxy_count(current: usize, up: bool) -> usize {
+    if up {
+        GALAXY_PRESETS.iter().copied().find(|&p| p > current)
+    } else {
+        GALAXY_PRESETS.iter().copied().rev().find(|&p| p < current)
+    }
+    .unwrap_or(current)
+}
+
 /// Live conservation tracking: the total energy and momentum of the body
 /// system at the last baseline (scenario load / reset), and the most recent
 /// sampled values, so the HUD can show drift. Merges and spawns intentionally
@@ -294,7 +318,13 @@ fn setup(
         point_mat,
     };
 
-    let bodies = make_scenario(scenario.0);
+    // Galaxy body count: seeded from `SPACESIM_N` (default 1500), then
+    // adjustable live with `-`/`=`.
+    let galaxy_n = std::env::var("SPACESIM_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1500);
+    let bodies = make_scenario(scenario.0, galaxy_n);
     spawn_representation(&mut commands, &mut meshes, &palette, &bodies);
     let (e0, p0) = baseline(&bodies);
     commands.insert_resource(Conservation {
@@ -303,6 +333,7 @@ fn setup(
         e: e0,
         p: p0,
     });
+    commands.insert_resource(GalaxyCount(galaxy_n));
     commands.insert_resource(Simulation { bodies });
     commands.insert_resource(palette);
     commands.insert_resource(Ship {
@@ -510,6 +541,7 @@ fn handle_input(
     mut needs: ResMut<NeedsRespawn>,
     mut cons: ResMut<Conservation>,
     mut stepper: ResMut<GpuStepper>,
+    mut galaxy: ResMut<GalaxyCount>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
         controls.paused = !controls.paused;
@@ -552,11 +584,28 @@ fn handle_input(
     .find(|(k, _)| keys.just_pressed(*k))
     .map(|(_, id)| *id);
 
+    // `-` / `=` (and numpad -/+) step the galaxy body count through the scale
+    // presets. This forces the galaxy scenario, since that's the only one whose
+    // size is parameterized.
+    let down = keys.just_pressed(KeyCode::Minus) || keys.just_pressed(KeyCode::NumpadSubtract);
+    let up = keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::NumpadAdd);
+    let mut resized = false;
+    if down || up {
+        let next = step_galaxy_count(galaxy.0, up);
+        if next != galaxy.0 {
+            galaxy.0 = next;
+            resized = true;
+        }
+    }
+
     if let Some(id) = switch {
         scenario.0 = id;
     }
-    if reset || switch.is_some() {
-        sim.bodies = make_scenario(scenario.0);
+    if resized {
+        scenario.0 = 1;
+    }
+    if reset || switch.is_some() || resized {
+        sim.bodies = make_scenario(scenario.0, galaxy.0);
         ship.body = init_ship();
         ship.thrust = DVec3::ZERO;
         selection.0 = None;
@@ -935,6 +984,7 @@ fn update_hud(
     focus: Res<Focus>,
     selection: Res<Selection>,
     cons: Res<Conservation>,
+    galaxy: Res<GalaxyCount>,
     mut q: Query<&mut Text, With<HudText>>,
 ) {
     let fps = diagnostics
@@ -988,13 +1038,15 @@ fn update_hud(
         text.0 = format!(
             "FPS {fps:.0}   bodies {}   scenario {}   focus {focus_name}\n\
              ship speed {:.1}   {flags}\n\
-             {energy_str}   |momentum| drift {p_drift:.2}\n{sel}\n\
+             galaxy size {}   {energy_str}   |momentum| drift {p_drift:.2}\n{sel}\n\
              [drag] orbit  [scroll] zoom  [click] select  [R-drag] spawn\n\
              [WASD] fly  [Space] pause  [.] step  [ [ / ] ] speed  [F] focus\n\
-             [M] merge  [T] trails  [G] gpu/cpu  [R] reset  [1] galaxy [2] collide [3] solar [4] 3-body",
+             [M] merge  [T] trails  [G] gpu/cpu  [R] reset  [-/=] galaxy size\n\
+             [1] galaxy [2] collide [3] solar [4] 3-body",
             sim.bodies.len(),
             scenario.0,
             ship.body.vel.length(),
+            fmt_count(galaxy.0),
         );
     }
 }
@@ -1059,12 +1111,12 @@ fn init_ship() -> Body {
     Body::new(DVec3::new(r, 0.0, 0.0), DVec3::new(0.0, 0.0, v), 1.0)
 }
 
-fn make_scenario(id: u8) -> Vec<Body> {
+fn make_scenario(id: u8, galaxy_n: usize) -> Vec<Body> {
     match id {
         2 => make_collision(),
         3 => make_solar(),
         4 => make_three_body(),
-        _ => make_galaxy(),
+        _ => make_galaxy(galaxy_n),
     }
 }
 
@@ -1077,15 +1129,9 @@ struct GalaxySpec {
     outer: f64,
 }
 
-fn make_galaxy() -> Vec<Body> {
+fn make_galaxy(n: usize) -> Vec<Body> {
     let mut rng = Rng::new(0x5eed_1234);
     let mut bodies = Vec::new();
-    // `SPACESIM_N` overrides the disk size — handy for measuring how the
-    // renderer scales with body count.
-    let n = std::env::var("SPACESIM_N")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1500);
     add_galaxy(
         &mut bodies,
         &mut rng,
@@ -1191,6 +1237,15 @@ fn dvec_to_vec3(p: DVec3) -> Vec3 {
     Vec3::new(p.x as f32, p.y as f32, p.z as f32)
 }
 
+/// Compact body-count label for the HUD: `1.5k`, `100k`, `1.0M`.
+fn fmt_count(n: usize) -> String {
+    match n {
+        0..=9_999 => format!("{:.1}k", n as f64 / 1_000.0),
+        10_000..=999_999 => format!("{}k", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
 /// Visual radius multiplier from mass (roughly volume ∝ mass), clamped so the
 /// tiny disk motes stay visible and the big spawned bodies don't dominate.
 fn body_scale(mass: f64) -> f32 {
@@ -1260,7 +1315,7 @@ mod tests {
     #[test]
     fn all_scenarios_step_without_nan() {
         for id in 1..=4u8 {
-            let mut bodies = make_scenario(id);
+            let mut bodies = make_scenario(id, 1500);
             assert!(!bodies.is_empty(), "scenario {id} is empty");
             for _ in 0..100 {
                 step_block(&mut bodies, DT, 4, 0.2, THETA, SOFTENING, G);
@@ -1292,7 +1347,7 @@ mod tests {
 
     #[test]
     fn conservation_baseline_is_finite() {
-        let (e, p) = energy_momentum(&make_scenario(1));
+        let (e, p) = energy_momentum(&make_scenario(1, 1500));
         assert!(e.is_finite() && p.is_finite());
     }
 }

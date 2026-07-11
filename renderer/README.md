@@ -32,6 +32,8 @@ Interact
   velocity (a green aim line previews it)
 
 Simulation
+- **-** / **=** shrink / grow the galaxy body count (steps through scale presets
+  up to 1M, rebuilding live — no restart needed; also selects the galaxy scenario)
 - **Space** pause · **.** single-step · **[** / **]** slower / faster (steps per frame)
 - **G** toggle GPU stepping (GPU direct-summation vs CPU block timesteps)
 - **M** toggle merging (bodies coalesce, conserving mass & momentum via
@@ -96,7 +98,8 @@ finely than the slow outer bodies.
 
 ## Environment knobs (diagnostics)
 
-- `SPACESIM_N=<n>` — override the galaxy body count (scenario 1), for exploring scale.
+- `SPACESIM_N=<n>` — starting galaxy body count (scenario 1). You can also change
+  it live in-app with `-` / `=` (steps through presets 1.5k → 1M).
 - `SPACESIM_GPU=1` — start in GPU stepping mode (falls back to CPU if no adapter).
 - `SPACESIM_LOG_PERF=1` — print average FPS every 60 frames to stdout.
 - `SPACESIM_MAX_FRAMES=<n>` — exit after `n` frames instead of running until the
