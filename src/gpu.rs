@@ -72,9 +72,17 @@ pub(crate) struct GpuNode {
     pub mass: f32,
     pub half_width: f32,
     pub is_leaf: u32,
-    pub _pad: [u32; 2],
+    /// For a (bucket) leaf: the range `[body_start, body_start+body_count)` of
+    /// bodies it covers in the Morton-ordered position array. Unused for
+    /// internal nodes.
+    pub body_start: u32,
+    pub body_count: u32,
     pub children: [u32; 8],
 }
+
+/// Bodies per GPU bucket leaf. Small enough that the leaf direct-sum is cheap,
+/// large enough to shrink the tree and make leaf reads coalesced.
+const BUCKET_SIZE: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -96,11 +104,12 @@ struct GpuNode {
     mass: f32,
     half_width: f32,
     is_leaf: u32,
-    pad0: u32, pad1: u32,
+    body_start: u32, body_count: u32,
     children: array<u32, 8>,
 };
 struct Params { n: u32, theta2: f32, soft2: f32, g: f32 };
 
+// positions[k] = (x, y, z, mass) in Morton order.
 @group(0) @binding(0) var<storage, read> nodes: array<GpuNode>;
 @group(0) @binding(1) var<storage, read> positions: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> acc: array<vec4<f32>>;
@@ -122,19 +131,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     loop {
         if (sp == 0u) { break; }
         sp = sp - 1u;
-        // Read fields directly from the storage array. (Copying the node into a
-        // `let` and then dynamically indexing `.children[c]` is not allowed —
-        // dynamic indexing needs a memory-backed array, not a value.)
         let ni = stack[sp];
         let mass = nodes[ni].mass;
         if (mass == 0.0) { continue; }
         let r = vec3<f32>(nodes[ni].com_x, nodes[ni].com_y, nodes[ni].com_z) - pos;
         let d2 = dot(r, r);
         let s = nodes[ni].half_width * 2.0;
-        if (nodes[ni].is_leaf == 1u || (s * s < params.theta2 * d2)) {
+        if (s * s < params.theta2 * d2) {
+            // Far enough: treat the whole node as one point mass.
             let dist2 = d2 + params.soft2;
             let inv = inverseSqrt(dist2);
             a = a + r * (params.g * mass * inv * inv * inv);
+        } else if (nodes[ni].is_leaf == 1u) {
+            // Near bucket leaf: direct-sum its contiguous bodies.
+            let start = nodes[ni].body_start;
+            let end = start + nodes[ni].body_count;
+            for (var b: u32 = start; b < end; b = b + 1u) {
+                let bp = positions[b];
+                let rr = bp.xyz - pos;
+                let dist2 = dot(rr, rr) + params.soft2;
+                let inv = inverseSqrt(dist2);
+                a = a + rr * (params.g * bp.w * inv * inv * inv);
+            }
         } else {
             for (var c: u32 = 0u; c < 8u; c = c + 1u) {
                 let child = nodes[ni].children[c];
@@ -386,7 +404,7 @@ impl GpuContext {
     /// [`GpuContext::accelerations_cached`].
     pub fn build_bh_tree(&self, bodies: &[Body], theta: f64, softening: f64, g: f64) -> GpuBhTree {
         let tree = Octree::build_monopole(bodies, theta, softening, g);
-        let nodes = tree.gpu_nodes();
+        let nodes = tree.gpu_nodes(BUCKET_SIZE);
         let node_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("bh-nodes"),
             contents: bytemuck::cast_slice(&nodes),
@@ -424,12 +442,13 @@ impl GpuContext {
         // Query in Morton order so neighboring GPU threads (same warp) traverse
         // spatially-overlapping parts of the tree — far less warp divergence and
         // far better memory coalescing than querying in arbitrary body order.
+        // (x, y, z, mass) in Morton order — bucket leaves direct-sum from this.
         let positions: Vec<[f32; 4]> = tree
             .order
             .iter()
             .map(|&i| {
-                let p = bodies[i].pos;
-                [p.x as f32, p.y as f32, p.z as f32, 0.0]
+                let b = bodies[i];
+                [b.pos.x as f32, b.pos.y as f32, b.pos.z as f32, b.mass as f32]
             })
             .collect();
         let pos_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

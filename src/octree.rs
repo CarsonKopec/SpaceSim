@@ -282,18 +282,81 @@ impl Octree {
     /// (a single body or empty) — those contribute a monopole directly rather
     /// than recursing. `children` keep the `NONE` sentinel for empty octants.
     #[cfg(feature = "gpu")]
-    pub(crate) fn gpu_nodes(&self) -> Vec<crate::gpu::GpuNode> {
-        self.nodes
-            .iter()
-            .map(|n| crate::gpu::GpuNode {
-                com: [n.com.x as f32, n.com.y as f32, n.com.z as f32],
-                mass: n.mass as f32,
-                half_width: n.half_width as f32,
-                is_leaf: u32::from(!n.subdivided),
-                _pad: [0, 0],
-                children: n.children,
-            })
-            .collect()
+    ///
+    /// Any subtree containing at most `bucket_size` bodies is collapsed into a
+    /// single **bucket leaf** that references a contiguous range of bodies in
+    /// Morton (`order`) order, rather than emitting all its internal nodes. On
+    /// the GPU a bucket leaf is direct-summed (coalesced, contiguous reads)
+    /// when near, or treated as one point mass when far. This shrinks the tree
+    /// ~`bucket_size`x and turns the memory-latency-bound deep traversal into a
+    /// shallow walk plus small coherent direct sums — the key speedup at 1M.
+    pub(crate) fn gpu_nodes(&self, bucket_size: u32) -> Vec<crate::gpu::GpuNode> {
+        // Body count of each node's subtree (children have higher indices, so a
+        // reverse sweep visits them first).
+        let mut count = vec![0u32; self.nodes.len()];
+        for idx in (0..self.nodes.len()).rev() {
+            let n = &self.nodes[idx];
+            if n.subdivided {
+                count[idx] = n
+                    .children
+                    .iter()
+                    .filter(|&&c| c != NONE)
+                    .map(|&c| count[c as usize])
+                    .sum();
+            } else if n.body.is_some() {
+                count[idx] = 1;
+            }
+        }
+        let mut out = Vec::new();
+        let mut k = 0u32; // running body index in Morton order (== DFS leaf order)
+        self.flatten_bucketed(0, bucket_size, &count, &mut k, &mut out);
+        out
+    }
+
+    /// DFS flatten with bucketing (see `gpu_nodes`). Returns the emitted index
+    /// of `idx`. DFS visits leaves in Morton order, so `k` tracks the body
+    /// range each bucket covers in the uploaded (Morton-ordered) position array.
+    #[cfg(feature = "gpu")]
+    fn flatten_bucketed(
+        &self,
+        idx: usize,
+        bucket_size: u32,
+        count: &[u32],
+        k: &mut u32,
+        out: &mut Vec<crate::gpu::GpuNode>,
+    ) -> u32 {
+        let n = &self.nodes[idx];
+        let my = out.len() as u32;
+        let com = [n.com.x as f32, n.com.y as f32, n.com.z as f32];
+        let half_width = n.half_width as f32;
+        let mass = n.mass as f32;
+        out.push(crate::gpu::GpuNode {
+            com,
+            mass,
+            half_width,
+            is_leaf: 1,
+            body_start: 0,
+            body_count: 0,
+            children: [NONE; 8],
+        });
+
+        if !n.subdivided || count[idx] <= bucket_size {
+            // Bucket leaf: covers the next `count[idx]` bodies in Morton order.
+            let start = *k;
+            *k += count[idx];
+            out[my as usize].body_start = start;
+            out[my as usize].body_count = count[idx];
+        } else {
+            let mut children = [NONE; 8];
+            for (c, &ch) in n.children.iter().enumerate() {
+                if ch != NONE {
+                    children[c] = self.flatten_bucketed(ch as usize, bucket_size, count, k, out);
+                }
+            }
+            out[my as usize].is_leaf = 0;
+            out[my as usize].children = children;
+        }
+        my
     }
 }
 
