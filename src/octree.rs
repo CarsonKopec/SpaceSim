@@ -85,8 +85,13 @@ impl Octree {
     /// time units to match, rather than SI).
     pub fn build(bodies: &[Body], theta: f64, softening: f64, g: f64) -> Self {
         let (center, half_width) = bounding_cube(bodies);
+        // Reserve the arena up front. A well-spread cloud produces on the order
+        // of ~1.5 nodes per body; over-reserving slightly is far cheaper than
+        // the repeated reallocations of growing from empty to ~1.5M nodes.
+        let mut nodes = Vec::with_capacity(bodies.len() * 2 + 1);
+        nodes.push(Node::new_empty(center, half_width));
         let mut tree = Octree {
-            nodes: vec![Node::new_empty(center, half_width)],
+            nodes,
             order: morton_order(bodies, center, half_width),
             theta,
             softening,
@@ -327,6 +332,25 @@ impl Octree {
     /// Number of nodes in the arena — mostly useful for benchmarking/tuning.
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Flattens the arena into a GPU-uploadable node array (f32) for the GPU
+    /// Barnes-Hut traversal. `is_leaf` marks nodes that are not subdivided
+    /// (a single body or empty) — those contribute a monopole directly rather
+    /// than recursing. `children` keep the `NONE` sentinel for empty octants.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_nodes(&self) -> Vec<crate::gpu::GpuNode> {
+        self.nodes
+            .iter()
+            .map(|n| crate::gpu::GpuNode {
+                com: [n.com.x as f32, n.com.y as f32, n.com.z as f32],
+                mass: n.mass as f32,
+                half_width: n.half_width as f32,
+                is_leaf: u32::from(!n.subdivided),
+                _pad: [0, 0],
+                children: n.children,
+            })
+            .collect()
     }
 }
 

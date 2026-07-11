@@ -40,6 +40,9 @@ const SHIP_THRUST: f64 = 40.0;
 const SPAWN_MASS: f64 = 80.0;
 const SPAWN_VEL_SCALE: f64 = 0.6;
 const MAX_STEPS_PER_FRAME: u32 = 8;
+/// Above this body count the ship stops sampling gravity (its per-step CPU tree
+/// build would otherwise double the frame's build cost); it coasts on thrust.
+const SHIP_GRAVITY_MAX_N: usize = 40_000;
 
 // Rendering.
 const TRAIL_LEN: usize = 14;
@@ -641,24 +644,30 @@ fn step_simulation(
                 stepper.acc.clear();
             }
         }
-        // Integrate the ship against the current galaxy (semi-implicit Euler,
-        // plenty for a controlled object) with gravity + player thrust.
-        let tree = Octree::build(&sim.bodies, THETA, SOFTENING, G);
+        // Integrate the ship (semi-implicit Euler) with gravity + player
+        // thrust. The gravity query needs a CPU tree; above SHIP_GRAVITY_MAX_N
+        // that per-step O(n) build would dominate, so the ship coasts on thrust
+        // alone there (it's a probe, not a science object).
         let thrust = ship.thrust;
         let mut b = ship.body;
-        let a = tree.acceleration_at(b.pos, None) + thrust;
-        b.vel += a * DT;
+        let grav = if sim.bodies.len() <= SHIP_GRAVITY_MAX_N {
+            Octree::build(&sim.bodies, THETA, SOFTENING, G).acceleration_at(b.pos, None)
+        } else {
+            DVec3::ZERO
+        };
+        b.vel += (grav + thrust) * DT;
         b.pos += b.vel * DT;
         ship.body = b;
     }
 }
 
-/// One velocity-Verlet (KDK leapfrog) step using GPU direct-summation forces.
-/// The cached acceleration lets each step do a single GPU force evaluation.
+/// One velocity-Verlet (KDK leapfrog) step using GPU **Barnes-Hut** forces
+/// (O(n log n) — the direct-sum path is O(n²) and dies well before 1M). The
+/// cached acceleration lets each step do a single GPU force evaluation.
 fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
     let ctx = stepper.ctx.as_ref().expect("gpu_step called without a context");
     if stepper.acc.len() != bodies.len() {
-        stepper.acc = ctx.accelerations(bodies, SOFTENING, G);
+        stepper.acc = ctx.accelerations_bh(bodies, THETA, SOFTENING, G);
     }
     // Kick (half), using the force from the end of the previous step.
     for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
@@ -669,7 +678,7 @@ fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
         b.pos += b.vel * DT;
     }
     // New forces, then the closing half-kick (and carry them to next step).
-    stepper.acc = ctx.accelerations(bodies, SOFTENING, G);
+    stepper.acc = ctx.accelerations_bh(bodies, THETA, SOFTENING, G);
     for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
         b.vel += *a * (0.5 * DT);
     }

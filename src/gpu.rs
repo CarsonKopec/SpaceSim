@@ -15,6 +15,7 @@
 //! would want camera-relative coordinates first.
 
 use crate::body::Body;
+use crate::octree::Octree;
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 use wgpu::util::DeviceExt;
@@ -61,14 +62,103 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// A reusable GPU context (adapter + device + queue + compiled pipeline).
-/// Construction negotiates an adapter and compiles the shader, so build one
-/// and reuse it across many [`GpuContext::accelerations`] calls.
+/// A flattened octree node for the GPU Barnes-Hut traversal. Scalar layout
+/// (no `vec3`) so the `#[repr(C)]` and WGSL struct layouts match exactly:
+/// 64 bytes, 4-byte aligned. Built by `Octree::gpu_nodes`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct GpuNode {
+    pub com: [f32; 3],
+    pub mass: f32,
+    pub half_width: f32,
+    pub is_leaf: u32,
+    pub _pad: [u32; 2],
+    pub children: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BhParams {
+    n: u32,
+    theta2: f32,
+    soft2: f32,
+    g: f32,
+}
+
+/// Stackless (explicit per-thread stack) Barnes-Hut traversal. Each invocation
+/// walks the flattened tree for one body, accepting a node as a single point
+/// mass when it is a leaf or far enough (`(s/d)^2 < theta^2`), else pushing its
+/// children. Monopole only — the softened `r=0` self term is naturally zero, so
+/// no explicit self-exclusion is needed.
+const BH_SHADER: &str = r#"
+struct GpuNode {
+    com_x: f32, com_y: f32, com_z: f32,
+    mass: f32,
+    half_width: f32,
+    is_leaf: u32,
+    pad0: u32, pad1: u32,
+    children: array<u32, 8>,
+};
+struct Params { n: u32, theta2: f32, soft2: f32, g: f32 };
+
+@group(0) @binding(0) var<storage, read> nodes: array<GpuNode>;
+@group(0) @binding(1) var<storage, read> positions: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> acc: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform> params: Params;
+
+const NONE: u32 = 0xffffffffu;
+const STACK_SIZE: u32 = 128u;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.n) { return; }
+    let pos = positions[i].xyz;
+    var a = vec3<f32>(0.0, 0.0, 0.0);
+
+    var stack: array<u32, 128>;
+    stack[0] = 0u;
+    var sp: u32 = 1u;
+    loop {
+        if (sp == 0u) { break; }
+        sp = sp - 1u;
+        // Read fields directly from the storage array. (Copying the node into a
+        // `let` and then dynamically indexing `.children[c]` is not allowed —
+        // dynamic indexing needs a memory-backed array, not a value.)
+        let ni = stack[sp];
+        let mass = nodes[ni].mass;
+        if (mass == 0.0) { continue; }
+        let r = vec3<f32>(nodes[ni].com_x, nodes[ni].com_y, nodes[ni].com_z) - pos;
+        let d2 = dot(r, r);
+        let s = nodes[ni].half_width * 2.0;
+        if (nodes[ni].is_leaf == 1u || (s * s < params.theta2 * d2)) {
+            let dist2 = d2 + params.soft2;
+            let inv = inverseSqrt(dist2);
+            a = a + r * (params.g * mass * inv * inv * inv);
+        } else {
+            for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+                let child = nodes[ni].children[c];
+                if (child != NONE && sp < STACK_SIZE) {
+                    stack[sp] = child;
+                    sp = sp + 1u;
+                }
+            }
+        }
+    }
+    acc[i] = vec4<f32>(a, 0.0);
+}
+"#;
+
+/// A reusable GPU context (adapter + device + queue + compiled pipelines).
+/// Construction negotiates an adapter and compiles the shaders, so build one
+/// and reuse it across many calls.
 pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    bh_pipeline: wgpu::ComputePipeline,
+    bh_layout: wgpu::BindGroupLayout,
     adapter_name: String,
 }
 
@@ -132,11 +222,42 @@ impl GpuContext {
             cache: None,
         });
 
+        // Barnes-Hut traversal pipeline: nodes + positions (read), acc (write),
+        // params (uniform).
+        let bh_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("barnes-hut"),
+            source: wgpu::ShaderSource::Wgsl(BH_SHADER.into()),
+        });
+        let bh_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("barnes-hut-layout"),
+            entries: &[
+                storage_entry(0, true),
+                storage_entry(1, true),
+                storage_entry(2, false),
+                uniform_entry(3),
+            ],
+        });
+        let bh_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&bh_layout],
+            push_constant_ranges: &[],
+        });
+        let bh_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("barnes-hut"),
+            layout: Some(&bh_pipeline_layout),
+            module: &bh_module,
+            entry_point: "main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Ok(Self {
             device,
             queue,
             pipeline,
             layout,
+            bh_pipeline,
+            bh_layout,
             adapter_name,
         })
     }
@@ -222,6 +343,121 @@ impl GpuContext {
             pass.set_bind_group(0, &bind_group, &[]);
             let groups = (n as u32).div_ceil(64);
             pass.dispatch_workgroups(groups, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&acc_buf, 0, &readback, 0, out_size);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().map_err(|e| e.to_string()).unwrap();
+
+        let data = slice.get_mapped_range();
+        let raw: &[[f32; 4]] = bytemuck::cast_slice(&data);
+        let result: Vec<DVec3> = raw
+            .iter()
+            .map(|v| DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64))
+            .collect();
+        drop(data);
+        readback.unmap();
+        result
+    }
+
+    /// Barnes-Hut acceleration on the GPU (O(n log n)). Builds the octree on
+    /// the CPU, uploads its flattened nodes plus body positions, and runs a
+    /// stackless traversal per body. Monopole-only and f32 — slightly less
+    /// accurate than the CPU quadrupole path, but the right tool at large N.
+    /// At `theta = 0` it degrades to full traversal (exact direct summation).
+    pub fn accelerations_bh(
+        &self,
+        bodies: &[Body],
+        theta: f64,
+        softening: f64,
+        g: f64,
+    ) -> Vec<DVec3> {
+        let n = bodies.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let tree = Octree::build(bodies, theta, softening, g);
+        let nodes = tree.gpu_nodes();
+        let positions: Vec<[f32; 4]> = bodies
+            .iter()
+            .map(|b| [b.pos.x as f32, b.pos.y as f32, b.pos.z as f32, 0.0])
+            .collect();
+        let params = BhParams {
+            n: n as u32,
+            theta2: (theta * theta) as f32,
+            soft2: (softening * softening) as f32,
+            g: g as f32,
+        };
+
+        let node_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bh-nodes"),
+            contents: bytemuck::cast_slice(&nodes),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let pos_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bh-positions"),
+            contents: bytemuck::cast_slice(&positions),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let out_size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
+        let acc_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bh-acc"),
+            size: out_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let params_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bh-params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bh-readback"),
+            size: out_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.bh_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: node_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pos_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: acc_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.bh_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
         }
         encoder.copy_buffer_to_buffer(&acc_buf, 0, &readback, 0, out_size);
         self.queue.submit(Some(encoder.finish()));
