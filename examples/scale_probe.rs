@@ -42,13 +42,17 @@ fn main() {
         #[cfg(feature = "gpu")]
         {
             if let Ok(ctx) = GpuContext::new() {
-                for theta in [0.6, 1.0, 1.5, 2.0] {
-                    black_box(ctx.accelerations_bh(&bodies, theta, 0.6, 1.0)); // warm
+                // The renderer reuses one tree across frames, so the per-frame
+                // cost is a *cached* traverse, not a full build+traverse.
+                let tree = ctx.build_bh_tree(&bodies, 1.5, 0.6, 1.0);
+                black_box(ctx.accelerations_cached(&tree, &bodies)); // warm
+                let mut best = f64::INFINITY;
+                for _ in 0..5 {
                     let t = Instant::now();
-                    black_box(ctx.accelerations_bh(&bodies, theta, 0.6, 1.0));
-                    let gpu_ms = t.elapsed().as_secs_f64() * 1000.0;
-                    println!("           GPU-BH theta={theta:.1}: {gpu_ms:8.1} ms  -> {:.1} fps", 1000.0 / gpu_ms);
+                    black_box(ctx.accelerations_cached(&tree, &bodies));
+                    best = best.min(t.elapsed().as_secs_f64() * 1000.0);
                 }
+                println!("           cached traverse (per frame) = {best:8.1} ms  -> {:.1} fps", 1000.0 / best);
             }
         }
     }

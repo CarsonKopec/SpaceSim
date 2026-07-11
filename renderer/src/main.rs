@@ -41,7 +41,7 @@ const GPU_THETA: f64 = 1.5;
 /// Frames the GPU Barnes-Hut tree is reused before rebuilding. The CPU build is
 /// the dominant cost at large N; bodies drift little per frame, so traversing a
 /// tree a handful of frames stale is visually fine and amortizes the build.
-const GPU_TREE_REBUILD_INTERVAL: u32 = 8;
+const GPU_TREE_REBUILD_INTERVAL: u32 = 16;
 const DT: f64 = 0.02;
 const MERGE_DISTANCE: f64 = 1.0;
 const CORE_MASS_THRESHOLD: f64 = 4_000.0;
