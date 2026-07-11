@@ -45,36 +45,35 @@ jumps when bodies merge; momentum stays put).
 
 ## Scaling
 
-Measured on an RTX 4060 Ti, single galaxy. **Press G** to switch the sim
-between CPU block timesteps and GPU direct-summation stepping:
+Measured on an RTX 4060 Ti, single galaxy. **Press G** to toggle GPU stepping
+(`SPACESIM_GPU=1` starts in it). GPU mode steps with the core's **GPU
+Barnes-Hut** kernel — O(n log n), built on the CPU each step and traversed on
+the GPU:
 
-| bodies | CPU FPS | GPU FPS |
-|-------:|--------:|--------:|
-| 20000  | ~12     | 56      |
-| 50000  | ~5      | 30      |
-| 100000 | ~2      | 10      |
+| bodies | CPU (block) | GPU (Barnes-Hut) |
+|-------:|------------:|-----------------:|
+| 100k   | ~2 fps      | ~14 fps          |
+| 300k   | ~1 fps      | ~9 fps           |
+| 1M     | <1 fps      | ~3 fps           |
 
-GPU stepping makes **~50k bodies interactive** — a 5–6× lift, because the force
-evaluation moves off the CPU. It's a separate wgpu instance from Bevy's; the two
-coexist fine on one GPU. (`SPACESIM_GPU=1` starts in GPU mode.)
+**1M bodies runs and is navigable** (~3 fps), loading in a couple of seconds.
+The GPU force eval was taken from ~1 fps to ~3 fps at 1M by, in order of impact:
+computing the Morton sort key once instead of on every comparison; building the
+octree subtrees in parallel (rayon); issuing the GPU queries in Morton order
+(warp coherence); and skipping the quadrupole pass the monopole GPU kernel never
+reads.
 
-Two honest findings from measuring this:
+At 1M the remaining cost splits roughly build ~185 ms + GPU traverse ~120 ms per
+step. Both are near the tractable CPU/GPU limit here; pushing further would mean
+a *GPU tree build* or *temporal tree reuse* (reusing a slightly-stale tree across
+frames) — larger or approximate changes left as future work.
 
-- **Past ~50k the GPU force eval is the bottleneck, not rendering.** The GPU
-  kernel is O(n²) direct summation; at 100k that's ~63 ms/step on its own.
-  Real-time beyond 50k would need a *GPU Barnes-Hut* (O(n log n)) kernel — a
-  much larger piece of work than this.
-- **Instancing didn't help FPS.** Above `POINT_CLOUD_N` (50k) the renderer draws
-  bodies as a single updated point-cloud mesh instead of one ECS entity each.
-  This was expected to raise the render ceiling, but since physics is the limit,
-  it made no FPS difference (spheres are actually a touch faster in the
-  interactive range). Its real value is ECS/memory footprint — one entity
-  instead of 100k+ — which is what lets 100k–200k run at all without an entity
-  explosion. Below 50k the nicer bloom-lit spheres are used.
-
-Lower-cost safeguards that do help responsiveness: trails auto-suppress above
-4k bodies (visual mush at that density), and the O(n²) energy readout is skipped
-above 6k (momentum, O(n), still shows).
+Rendering is not the bottleneck at these counts. Above `POINT_CLOUD_N` (50k) the
+renderer draws bodies as a single updated point-cloud mesh (one entity instead
+of N) — this doesn't raise FPS (physics is the limit) but its low ECS/memory
+footprint is what lets 100k–1M run at all. Below 50k the nicer bloom-lit spheres
+are used. Trails auto-suppress above 4k bodies, and the O(n²) energy readout
+(and its startup baseline) is skipped above 6k so large scenes load instantly.
 
 ## Tuning
 
