@@ -286,6 +286,7 @@ fn setup(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     scenario: Res<Scenario>,
+    controls: Res<Controls>,
 ) {
     let star_mesh = meshes.add(Sphere::new(0.5).mesh().ico(2).unwrap());
     let core_mesh = meshes.add(Sphere::new(3.0).mesh().ico(3).unwrap());
@@ -325,6 +326,12 @@ fn setup(
         .and_then(|s| s.parse().ok())
         .unwrap_or(1500);
     let bodies = make_scenario(scenario.0, galaxy_n);
+    info!(
+        "scenario {} · {} bodies · {} stepping requested",
+        scenario.0,
+        bodies.len(),
+        if controls.gpu { "GPU" } else { "CPU" }
+    );
     spawn_representation(&mut commands, &mut meshes, &palette, &bodies);
     let (e0, p0) = baseline(&bodies);
     commands.insert_resource(Conservation {
@@ -545,26 +552,35 @@ fn handle_input(
 ) {
     if keys.just_pressed(KeyCode::Space) {
         controls.paused = !controls.paused;
+        info!("{}", if controls.paused { "paused" } else { "running" });
     }
     if keys.just_pressed(KeyCode::KeyG) && stepper.ctx.is_some() {
         controls.gpu = !controls.gpu;
         stepper.acc.clear();
         stepper.tree = None;
+        info!(
+            "stepping → {}",
+            if controls.gpu { "GPU Barnes-Hut" } else { "CPU block" }
+        );
     }
     if keys.just_pressed(KeyCode::Period) {
         controls.single_step = true;
     }
     if keys.just_pressed(KeyCode::BracketLeft) {
         controls.steps_per_frame = controls.steps_per_frame.saturating_sub(1).max(1);
+        info!("steps/frame → {}", controls.steps_per_frame);
     }
     if keys.just_pressed(KeyCode::BracketRight) {
         controls.steps_per_frame = (controls.steps_per_frame + 1).min(MAX_STEPS_PER_FRAME);
+        info!("steps/frame → {}", controls.steps_per_frame);
     }
     if keys.just_pressed(KeyCode::KeyM) {
         controls.merging = !controls.merging;
+        info!("merging → {}", if controls.merging { "on" } else { "off" });
     }
     if keys.just_pressed(KeyCode::KeyT) {
         controls.trails = !controls.trails;
+        info!("trails → {}", if controls.trails { "on" } else { "off" });
     }
     if keys.just_pressed(KeyCode::KeyF) {
         *focus = match *focus {
@@ -621,6 +637,14 @@ fn handle_input(
             e: e0,
             p: p0,
         };
+        let how = if resized {
+            "resized"
+        } else if reset {
+            "reset"
+        } else {
+            "loaded"
+        };
+        info!("{how} scenario {} · {} bodies", scenario.0, sim.bodies.len());
     }
 }
 
@@ -710,6 +734,7 @@ fn step_simulation(
                 needs.0 = true;
                 stepper.acc.clear();
                 stepper.tree = None;
+                info!("merged {removed} bodies → {} remain", sim.bodies.len());
             }
         }
         // Integrate the ship (semi-implicit Euler) with gravity + player
@@ -1062,21 +1087,35 @@ fn maybe_exit(mut frames: Local<u32>, mut exits: MessageWriter<AppExit>) {
     }
 }
 
-/// Prints average FPS every 60 frames when `SPACESIM_LOG_PERF` is set — used to
-/// measure how the renderer scales with body count.
-fn log_perf(diagnostics: Res<DiagnosticsStore>, sim: Res<Simulation>, mut frames: Local<u32>) {
-    if std::env::var("SPACESIM_LOG_PERF").is_err() {
-        return;
-    }
+/// Periodic status line: FPS, frame time, body count, stepping mode, and speed.
+/// Prints every ~3 s by default; `SPACESIM_LOG_PERF=1` bumps it to every 60
+/// frames for finer perf measurement.
+fn log_perf(
+    diagnostics: Res<DiagnosticsStore>,
+    sim: Res<Simulation>,
+    controls: Res<Controls>,
+    mut frames: Local<u32>,
+) {
     *frames += 1;
-    if !(*frames).is_multiple_of(60) {
+    let interval = if std::env::var("SPACESIM_LOG_PERF").is_ok() { 60 } else { 180 };
+    if !(*frames).is_multiple_of(interval) {
         return;
     }
     let fps = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FPS)
-        .and_then(|d| d.average())
+        .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
-    println!("[perf] N={} frame={} avg_fps={:.1}", sim.bodies.len(), *frames, fps);
+    let frame_ms = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+        .and_then(|d| d.smoothed())
+        .unwrap_or(0.0);
+    info!(
+        "{fps:.0} fps · {frame_ms:.1} ms/frame · {} bodies · {} · x{} steps{}",
+        sim.bodies.len(),
+        if controls.gpu { "GPU" } else { "CPU" },
+        controls.steps_per_frame,
+        if controls.paused { " · paused" } else { "" },
+    );
 }
 
 // --- Cursor / ray helpers ---------------------------------------------------

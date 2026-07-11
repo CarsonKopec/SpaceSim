@@ -101,6 +101,8 @@ finely than the slow outer bodies.
 - `SPACESIM_N=<n>` — starting galaxy body count (scenario 1). You can also change
   it live in-app with `-` / `=` (steps through presets 1.5k → 1M).
 - `SPACESIM_GPU=1` — start in GPU stepping mode (falls back to CPU if no adapter).
-- `SPACESIM_LOG_PERF=1` — print average FPS every 60 frames to stdout.
+- `SPACESIM_LOG_PERF=1` — bump the periodic status line (fps · ms/frame · bodies ·
+  mode · steps) from every ~3 s to every 60 frames. The status line and event logs
+  (scenario loads, resizes, toggles, merges) print by default without this.
 - `SPACESIM_MAX_FRAMES=<n>` — exit after `n` frames instead of running until the
   window is closed (used for headless smoke-testing).
