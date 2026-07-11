@@ -382,11 +382,18 @@ impl GpuContext {
         if n == 0 {
             return Vec::new();
         }
-        let tree = Octree::build(bodies, theta, softening, g);
+        let tree = Octree::build_monopole(bodies, theta, softening, g);
         let nodes = tree.gpu_nodes();
-        let positions: Vec<[f32; 4]> = bodies
+        // Query in Morton order so neighboring GPU threads (same warp) traverse
+        // spatially-overlapping parts of the tree — far less warp divergence and
+        // far better memory coalescing than querying in arbitrary body order.
+        let order = tree.order();
+        let positions: Vec<[f32; 4]> = order
             .iter()
-            .map(|b| [b.pos.x as f32, b.pos.y as f32, b.pos.z as f32, 0.0])
+            .map(|&i| {
+                let p = bodies[i].pos;
+                [p.x as f32, p.y as f32, p.z as f32, 0.0]
+            })
             .collect();
         let params = BhParams {
             n: n as u32,
@@ -472,10 +479,12 @@ impl GpuContext {
 
         let data = slice.get_mapped_range();
         let raw: &[[f32; 4]] = bytemuck::cast_slice(&data);
-        let result: Vec<DVec3> = raw
-            .iter()
-            .map(|v| DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64))
-            .collect();
+        // Results are in Morton (query) order; scatter back to body order.
+        let mut result = vec![DVec3::ZERO; n];
+        for (k, &i) in order.iter().enumerate() {
+            let v = raw[k];
+            result[i] = DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+        }
         drop(data);
         readback.unmap();
         result

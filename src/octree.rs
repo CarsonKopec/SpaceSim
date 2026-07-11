@@ -84,6 +84,16 @@ impl Octree {
     /// simulating in (many N-body codes just use G = 1 and pick mass/length/
     /// time units to match, rather than SI).
     pub fn build(bodies: &[Body], theta: f64, softening: f64, g: f64) -> Self {
+        let mut tree = Self::build_monopole(bodies, theta, softening, g);
+        tree.finalize_quadrupoles(bodies);
+        tree
+    }
+
+    /// Builds the tree *without* the quadrupole pass. The GPU traversal is
+    /// monopole-only, so computing the per-node quadrupole tensors (a sweep
+    /// over every internal node) would be pure waste for it — skipping it is a
+    /// free speedup on the GPU path at large N.
+    pub(crate) fn build_monopole(bodies: &[Body], theta: f64, softening: f64, g: f64) -> Self {
         let (center, half_width) = bounding_cube(bodies);
         // Insert in Z-order (Morton) rather than array order (roadmap #4).
         // Spatially-near bodies then get inserted consecutively, so the parent
@@ -94,15 +104,13 @@ impl Octree {
         // by position), only the memory-access pattern.
         let order = morton_order(bodies, center, half_width);
         let nodes = build_arena(bodies, &order, center, half_width);
-        let mut tree = Octree {
+        Octree {
             nodes,
             order,
             theta,
             softening,
             g,
-        };
-        tree.finalize_quadrupoles(bodies);
-        tree
+        }
     }
 
     /// Acceleration on every body, the cache-friendly way: queries are issued
@@ -260,6 +268,13 @@ impl Octree {
     /// Number of nodes in the arena — mostly useful for benchmarking/tuning.
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Body indices in Morton order — used to issue GPU force queries in a
+    /// spatially-coherent order (neighboring threads walk similar nodes).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn order(&self) -> &[usize] {
+        &self.order
     }
 
     /// Flattens the arena into a GPU-uploadable node array (f32) for the GPU
