@@ -282,7 +282,7 @@ fn setup(
 
     let bodies = make_scenario(scenario.0);
     spawn_representation(&mut commands, &mut meshes, &palette, &bodies);
-    let (e0, p0) = energy_momentum(&bodies);
+    let (e0, p0) = baseline(&bodies);
     commands.insert_resource(Conservation {
         e0,
         p0,
@@ -546,8 +546,9 @@ fn handle_input(
         selection.0 = None;
         needs.0 = true;
         stepper.acc.clear();
-        // New baseline for the conservation readout.
-        let (e0, p0) = energy_momentum(&sim.bodies);
+        // New baseline for the conservation readout (skips O(n²) energy at
+        // large N so reset stays instant).
+        let (e0, p0) = baseline(&sim.bodies);
         *cons = Conservation {
             e0,
             p0,
@@ -1147,11 +1148,27 @@ fn body_scale(mass: f64) -> f32 {
 /// Total energy and momentum of the body system, for the conservation HUD.
 fn energy_momentum(bodies: &[Body]) -> (f64, DVec3) {
     let e = total_energy(bodies, SOFTENING, G);
-    let p = bodies
+    let p = momentum(bodies);
+    (e, p)
+}
+
+/// Total momentum — O(n), always cheap.
+fn momentum(bodies: &[Body]) -> DVec3 {
+    bodies
         .iter()
         .map(|b| b.vel * b.mass)
-        .fold(DVec3::ZERO, |a, x| a + x);
-    (e, p)
+        .fold(DVec3::ZERO, |a, x| a + x)
+}
+
+/// Conservation baseline. Crucially skips the O(n²) `total_energy` above
+/// `CONSERVATION_MAX_N` — otherwise loading a large scenario would hang for
+/// minutes computing energy for a readout that isn't even shown at that N.
+fn baseline(bodies: &[Body]) -> (f64, DVec3) {
+    if bodies.len() > CONSERVATION_MAX_N {
+        (0.0, momentum(bodies))
+    } else {
+        energy_momentum(bodies)
+    }
 }
 
 fn speed_bucket(speed: f64) -> usize {
