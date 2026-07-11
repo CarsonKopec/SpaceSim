@@ -133,16 +133,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ni = stack[sp];
         let mass = nodes[ni].mass;
         if (mass == 0.0) { continue; }
-        let r = vec3<f32>(nodes[ni].com_x, nodes[ni].com_y, nodes[ni].com_z) - pos;
-        let d2 = dot(r, r);
-        let s = nodes[ni].half_width * 2.0;
-        if (s * s < params.theta2 * d2) {
-            // Far enough: treat the whole node as one point mass.
-            let dist2 = d2 + params.soft2;
-            let inv = inverseSqrt(dist2);
-            a = a + r * (params.g * mass * inv * inv * inv);
-        } else if (nodes[ni].is_leaf == 1u) {
-            // Near bucket leaf: direct-sum its contiguous bodies.
+        if (nodes[ni].is_leaf == 1u) {
+            // Leaves are ALWAYS direct-summed, never monopole-approximated.
+            // This is what makes self-interaction safe: the querying body lives
+            // in exactly one leaf, and there its self term has rr == 0 (so it
+            // contributes nothing). If a leaf could instead be treated as a far
+            // point mass, a body could feel a node that *contains itself* — for
+            // the massive central body that is a catastrophic spurious self-force
+            // that launches the whole system. Direct-summing every leaf costs a
+            // few extra ops for far buckets but keeps forces correct.
             let start = nodes[ni].body_start;
             let end = start + nodes[ni].body_count;
             for (var b: u32 = start; b < end; b = b + 1u) {
@@ -152,6 +151,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let inv = inverseSqrt(dist2);
                 a = a + rr * (params.g * bp.w * inv * inv * inv);
             }
+            continue;
+        }
+        let r = vec3<f32>(nodes[ni].com_x, nodes[ni].com_y, nodes[ni].com_z) - pos;
+        let d2 = dot(r, r);
+        let s = nodes[ni].half_width * 2.0;
+        if (s * s < params.theta2 * d2) {
+            // Far enough: treat the (internal) node as one point mass.
+            let dist2 = d2 + params.soft2;
+            let inv = inverseSqrt(dist2);
+            a = a + r * (params.g * mass * inv * inv * inv);
         } else {
             for (var c: u32 = 0u; c < 8u; c = c + 1u) {
                 let child = nodes[ni].children[c];

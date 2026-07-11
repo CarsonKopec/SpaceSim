@@ -140,6 +140,67 @@ fn gpu_bh_theta_half_is_close_to_direct() {
 }
 
 #[test]
+fn gpu_bh_massive_central_body_has_no_self_force() {
+    // Regression: a heavy body sitting at the domain center (a galactic core)
+    // must not feel its own mass. The traversal used to (a) monopole-approximate
+    // a leaf that contained the querying body and (b) mis-sort a body exactly on
+    // a cell-center plane into a cell that didn't contain it — either way the
+    // core felt a huge spurious self-force (~1e4 vs ~0) and launched the whole
+    // system. theta=0 can't catch this (it opens every node); theta>0 with a
+    // big mass ratio does. Check against direct summation.
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("no GPU adapter ({e}); skipping");
+            return;
+        }
+    };
+    let (softening, g) = (0.6, 1.0);
+
+    let mut s = 0x5eed_1234u64;
+    let mut rnd = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 11) as f64 / (1u64 << 53) as f64
+    };
+    // Central 20000-mass body at the exact center, plus a light disk around it.
+    let mut bodies = vec![Body::new(DVec3::ZERO, DVec3::ZERO, 20_000.0)];
+    for _ in 0..3000 {
+        let r = 6.0 + 54.0 * rnd().sqrt();
+        let a = rnd() * std::f64::consts::TAU;
+        bodies.push(Body::new(
+            DVec3::new(r * a.cos(), (rnd() - 0.5) * 2.0, r * a.sin()),
+            DVec3::ZERO,
+            0.2 + rnd() * 0.8,
+        ));
+    }
+
+    let bh = ctx.accelerations_bh(&bodies, 0.6, softening, g);
+    let direct = cpu_direct(&bodies, softening, g);
+
+    // The central body feels a near-zero net force by symmetry; the buggy path
+    // gave it ~1e4. Assert it stays small in absolute terms.
+    assert!(
+        bh[0].length() < 1.0,
+        "central body should feel ~no net force, got |a| = {}",
+        bh[0].length()
+    );
+
+    // And every body should track direct summation within monopole tolerance —
+    // no body should have an order-of-magnitude wrong force.
+    let mut max_rel = 0.0f64;
+    for (a, d) in bh.iter().zip(direct.iter()) {
+        assert!(a.is_finite());
+        max_rel = max_rel.max((*a - *d).length() / d.length().max(1e-6));
+    }
+    assert!(
+        max_rel < 0.2,
+        "max relative force error with a massive core should be small, got {max_rel}"
+    );
+}
+
+#[test]
 fn gpu_handles_empty_and_single() {
     let ctx = match GpuContext::new() {
         Ok(c) => c,

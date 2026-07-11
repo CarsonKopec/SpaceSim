@@ -277,6 +277,40 @@ fn outer(a: DVec3, b: DVec3) -> DMat3 {
     DMat3::from_cols(a * b.x, a * b.y, a * b.z)
 }
 
+/// Number of levels the 21-bit-per-axis Morton code resolves. The octant at
+/// level `d` (0 = coarsest) lives in code bits `3*(MORTON_LEVELS-1-d) ..+3`.
+const MORTON_LEVELS: u32 = 21;
+
+/// The 63-bit Morton (Z-order) code of a point in the bounding cube, quantized
+/// to [`MORTON_LEVELS`] bits per axis. Factored out so the GPU tree build can
+/// partition cells by the *same* code bits the sort used — deriving octants
+/// from a fresh float comparison instead (as `octant_index` does) disagrees
+/// with the quantization exactly on cell-center planes, which mis-sorts a body
+/// sitting on one (e.g. a massive core at the domain center) into a cell that
+/// doesn't contain it.
+fn morton_code(p: DVec3, center: DVec3, half_width: f64) -> u64 {
+    let min = center - DVec3::splat(half_width);
+    let scale = 1.0 / (2.0 * half_width);
+    let max_q = ((1u64 << MORTON_LEVELS) - 1) as f64;
+    let q = |v: f64| -> u64 {
+        // `bounding_cube` pads the cube slightly so every body maps into [0,1);
+        // clamp defensively anyway against fp edge cases.
+        ((v * scale).clamp(0.0, 1.0) * max_q) as u64
+    };
+    let x = q(p.x - min.x);
+    let y = q(p.y - min.y);
+    let z = q(p.z - min.z);
+    split3(x) | (split3(y) << 1) | (split3(z) << 2)
+}
+
+/// The octant (0..8) a Morton `code` selects at tree `depth` — the three
+/// interleaved axis bits for that level, matching `octant_index`'s bit layout
+/// (x→1, y→2, z→4).
+fn morton_octant(code: u64, depth: u32) -> usize {
+    let level = MORTON_LEVELS - 1 - depth;
+    ((code >> (3 * level)) & 7) as usize
+}
+
 /// Returns body indices sorted by their Morton (Z-order) code within the
 /// bounding cube. Positions are quantized to 21 bits per axis (so the three
 /// interleaved axes fit in a 63-bit `u64`), which is far finer than any tree
@@ -285,28 +319,13 @@ fn morton_order(bodies: &[Body], center: DVec3, half_width: f64) -> Vec<usize> {
     if bodies.len() < 2 {
         return (0..bodies.len()).collect();
     }
-    let min = center - DVec3::splat(half_width);
-    let scale = 1.0 / (2.0 * half_width);
-    let max_q = ((1u64 << 21) - 1) as f64;
-    let code = |p: DVec3| -> u64 {
-        let q = |v: f64| -> u64 {
-            // `bounding_cube` pads the cube slightly so every body maps into
-            // [0,1); clamp defensively anyway against fp edge cases.
-            ((v * scale).clamp(0.0, 1.0) * max_q) as u64
-        };
-        let x = q(p.x - min.x);
-        let y = q(p.y - min.y);
-        let z = q(p.z - min.z);
-        split3(x) | (split3(y) << 1) | (split3(z) << 2)
-    };
-
     // Compute each body's Morton code ONCE, then sort (code, index) pairs.
     // (`sort_by_key` would recompute the code on every comparison — O(n log n)
     // code evaluations, which dominated the build at large N.)
     let mut keyed: Vec<(u64, u32)> = bodies
         .iter()
         .enumerate()
-        .map(|(i, b)| (code(b.pos), i as u32))
+        .map(|(i, b)| (morton_code(b.pos, center, half_width), i as u32))
         .collect();
     #[cfg(feature = "parallel")]
     {
@@ -605,11 +624,18 @@ pub(crate) fn build_gpu_tree(
 ) -> (Vec<crate::gpu::GpuNode>, Vec<usize>) {
     let (center, half_width) = bounding_cube(bodies);
     let order = morton_order(bodies, center, half_width);
+    // Codes aligned with `order`, so the build partitions by the exact bits the
+    // sort used (see `morton_code`).
+    let codes: Vec<u64> = order
+        .iter()
+        .map(|&i| morton_code(bodies[i].pos, center, half_width))
+        .collect();
     let mut out = Vec::new();
     if !order.is_empty() {
         build_gpu_node(
             bodies,
             &order,
+            &codes,
             0,
             order.len(),
             center,
@@ -629,6 +655,7 @@ pub(crate) fn build_gpu_tree(
 fn build_gpu_node(
     bodies: &[Body],
     order: &[usize],
+    codes: &[u64],
     lo: usize,
     hi: usize,
     center: DVec3,
@@ -648,8 +675,9 @@ fn build_gpu_node(
         children: [NONE; 8],
     });
 
-    // Bucket leaf: small enough, or coincident bodies past MAX_DEPTH.
-    if hi - lo <= bucket_size || depth >= MAX_DEPTH {
+    // Bucket leaf: small enough, or the Morton code can no longer discriminate
+    // (bodies within one finest quantization cell — effectively coincident).
+    if hi - lo <= bucket_size || depth >= MORTON_LEVELS {
         let mut mass = 0.0;
         let mut com = DVec3::ZERO;
         for &i in &order[lo..hi] {
@@ -665,13 +693,17 @@ fn build_gpu_node(
         return (my, com, mass);
     }
 
-    // Partition [lo,hi) into 8 contiguous octant sub-ranges (octant is
-    // non-decreasing across the Morton-sorted range).
+    // Partition [lo,hi) into 8 contiguous octant sub-ranges using the Morton
+    // code bits for this depth. Because the range already shares all higher
+    // bits and the codes are sorted, this octant is non-decreasing across it —
+    // and, being the same bits the sort used, it never disagrees with the
+    // geometry (unlike a fresh `octant_index` float compare, which mis-sorts a
+    // body sitting exactly on a cell-center plane).
     let mut bounds = [lo; 9];
     let mut k = lo;
     for (oct, slot) in bounds.iter_mut().enumerate().take(8) {
         *slot = k;
-        while k < hi && octant_index(center, bodies[order[k]].pos) == oct {
+        while k < hi && morton_octant(codes[k], depth) == oct {
             k += 1;
         }
     }
@@ -687,6 +719,7 @@ fn build_gpu_node(
             let (cidx, ccom, cmass) = build_gpu_node(
                 bodies,
                 order,
+                codes,
                 clo,
                 chi,
                 cc,
