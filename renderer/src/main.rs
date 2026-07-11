@@ -17,7 +17,9 @@
 // types; both are idiomatic here, not smells.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
-use barnes_hut_core::{merge_within, step_block, total_energy, Body, DVec3, GpuContext, Octree};
+use barnes_hut_core::{
+    merge_within, step_block, total_energy, Body, DVec3, GpuBhTree, GpuContext, Octree,
+};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Hdr;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
@@ -36,6 +38,10 @@ const THETA: f64 = 0.6;
 /// Coarser opening angle for the GPU Barnes-Hut viz path: at 1M bodies a larger
 /// theta is visually indistinguishable but visits far fewer nodes per body.
 const GPU_THETA: f64 = 1.5;
+/// Frames the GPU Barnes-Hut tree is reused before rebuilding. The CPU build is
+/// the dominant cost at large N; bodies drift little per frame, so traversing a
+/// tree a handful of frames stale is visually fine and amortizes the build.
+const GPU_TREE_REBUILD_INTERVAL: u32 = 8;
 const DT: f64 = 0.02;
 const MERGE_DISTANCE: f64 = 1.0;
 const CORE_MASS_THRESHOLD: f64 = 4_000.0;
@@ -105,14 +111,18 @@ impl Default for Controls {
     }
 }
 
-/// GPU stepping context (the core's wgpu direct-summation path) plus a cache of
-/// the last acceleration, so leapfrog reuses one force evaluation per step.
-/// `ctx` is `None` when no GPU adapter is available — the app then falls back
-/// to CPU stepping.
+/// GPU stepping state. `ctx` is `None` when no GPU adapter is available — the
+/// app then falls back to CPU stepping. `acc` caches the last acceleration so
+/// leapfrog reuses one force eval per step. `tree` is a GPU-resident Barnes-Hut
+/// tree reused across several frames (temporal reuse) so the dominant CPU build
+/// cost is amortized; it's rebuilt every `GPU_TREE_REBUILD_INTERVAL` frames or
+/// whenever the body count changes.
 #[derive(Resource, Default)]
 struct GpuStepper {
     ctx: Option<GpuContext>,
     acc: Vec<DVec3>,
+    tree: Option<GpuBhTree>,
+    frames_since_build: u32,
 }
 
 /// Currently selected body index (from left-click picking), if any.
@@ -307,7 +317,7 @@ fn setup(
     }
     commands.insert_resource(GpuStepper {
         ctx: gpu.ok(),
-        acc: Vec::new(),
+        ..default()
     });
 
     spawn_starfield(&mut commands, &mut meshes, &mut materials);
@@ -505,6 +515,7 @@ fn handle_input(
     if keys.just_pressed(KeyCode::KeyG) && stepper.ctx.is_some() {
         controls.gpu = !controls.gpu;
         stepper.acc.clear();
+        stepper.tree = None;
     }
     if keys.just_pressed(KeyCode::Period) {
         controls.single_step = true;
@@ -549,6 +560,7 @@ fn handle_input(
         selection.0 = None;
         needs.0 = true;
         stepper.acc.clear();
+        stepper.tree = None;
         // New baseline for the conservation readout (skips O(n²) energy at
         // large N so reset stays instant).
         let (e0, p0) = baseline(&sim.bodies);
@@ -646,6 +658,7 @@ fn step_simulation(
             if removed > 0 {
                 needs.0 = true;
                 stepper.acc.clear();
+                stepper.tree = None;
             }
         }
         // Integrate the ship (semi-implicit Euler) with gravity + player
@@ -666,12 +679,44 @@ fn step_simulation(
 }
 
 /// One velocity-Verlet (KDK leapfrog) step using GPU **Barnes-Hut** forces
-/// (O(n log n) — the direct-sum path is O(n²) and dies well before 1M). The
-/// cached acceleration lets each step do a single GPU force evaluation.
+/// (O(n log n) — the direct-sum path is O(n²) and dies well before 1M).
+///
+/// The Barnes-Hut tree is *reused across frames* (temporal reuse): the CPU
+/// build is the dominant cost at large N, so we rebuild it only every
+/// `GPU_TREE_REBUILD_INTERVAL` frames (or when the body count changes) and
+/// traverse the slightly-stale tree with current positions in between —
+/// visually indistinguishable, and it amortizes the build. Each step still
+/// does a single GPU force eval (the cached acceleration carries over).
 fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
-    let ctx = stepper.ctx.as_ref().expect("gpu_step called without a context");
+    // Rebuild the tree if stale, missing, or built for a different body count.
+    let stale = stepper.frames_since_build >= GPU_TREE_REBUILD_INTERVAL;
+    let mismatch = stepper
+        .tree
+        .as_ref()
+        .is_none_or(|t| t.body_count() != bodies.len());
+    if stale || mismatch {
+        stepper.tree = Some(
+            stepper
+                .ctx
+                .as_ref()
+                .expect("gpu_step without a context")
+                .build_bh_tree(bodies, GPU_THETA, SOFTENING, G),
+        );
+        stepper.frames_since_build = 0;
+        stepper.acc.clear();
+    }
+    stepper.frames_since_build += 1;
+
+    let force = |stepper: &GpuStepper, bodies: &[Body]| {
+        stepper
+            .ctx
+            .as_ref()
+            .unwrap()
+            .accelerations_cached(stepper.tree.as_ref().unwrap(), bodies)
+    };
+
     if stepper.acc.len() != bodies.len() {
-        stepper.acc = ctx.accelerations_bh(bodies, GPU_THETA, SOFTENING, G);
+        stepper.acc = force(stepper, bodies);
     }
     // Kick (half), using the force from the end of the previous step.
     for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
@@ -681,8 +726,8 @@ fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
     for b in bodies.iter_mut() {
         b.pos += b.vel * DT;
     }
-    // New forces, then the closing half-kick (and carry them to next step).
-    stepper.acc = ctx.accelerations_bh(bodies, GPU_THETA, SOFTENING, G);
+    // New forces (against the reused tree), then the closing half-kick.
+    stepper.acc = force(stepper, bodies);
     for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
         b.vel += *a * (0.5 * DT);
     }

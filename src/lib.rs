@@ -9,7 +9,7 @@ mod octree;
 pub use block::{step_block, BlockStats, MAX_RUNGS};
 pub use body::Body;
 #[cfg(feature = "gpu")]
-pub use gpu::GpuContext;
+pub use gpu::{GpuBhTree, GpuContext};
 pub use collision::merge_within;
 pub use glam::DVec3;
 pub use integrator::{

@@ -371,42 +371,67 @@ impl GpuContext {
     /// stackless traversal per body. Monopole-only and f32 — slightly less
     /// accurate than the CPU quadrupole path, but the right tool at large N.
     /// At `theta = 0` it degrades to full traversal (exact direct summation).
-    pub fn accelerations_bh(
-        &self,
-        bodies: &[Body],
-        theta: f64,
-        softening: f64,
-        g: f64,
-    ) -> Vec<DVec3> {
-        let n = bodies.len();
-        if n == 0 {
+    pub fn accelerations_bh(&self, bodies: &[Body], theta: f64, softening: f64, g: f64) -> Vec<DVec3> {
+        if bodies.is_empty() {
             return Vec::new();
         }
+        let tree = self.build_bh_tree(bodies, theta, softening, g);
+        self.accelerations_cached(&tree, bodies)
+    }
+
+    /// Builds the octree on the CPU and uploads its flattened nodes to the GPU,
+    /// returning a reusable handle. Splitting this from the traversal lets a
+    /// caller amortize the (dominant) build cost by reusing one tree across
+    /// several frames while bodies drift only slightly — see
+    /// [`GpuContext::accelerations_cached`].
+    pub fn build_bh_tree(&self, bodies: &[Body], theta: f64, softening: f64, g: f64) -> GpuBhTree {
         let tree = Octree::build_monopole(bodies, theta, softening, g);
         let nodes = tree.gpu_nodes();
+        let node_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bh-nodes"),
+            contents: bytemuck::cast_slice(&nodes),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let params = BhParams {
+            n: bodies.len() as u32,
+            theta2: (theta * theta) as f32,
+            soft2: (softening * softening) as f32,
+            g: g as f32,
+        };
+        let params_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bh-params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        GpuBhTree {
+            node_buf,
+            params_buf,
+            order: tree.order().to_vec(),
+            n: bodies.len(),
+        }
+    }
+
+    /// Traverses an already-uploaded [`GpuBhTree`] with the *current* body
+    /// positions. Reusing a slightly-stale tree (nodes/centers-of-mass from a
+    /// few frames ago) is an acceptable approximation for visualization and
+    /// avoids the per-frame rebuild. `bodies` must have the same length as when
+    /// the tree was built; otherwise the (safe) fallback returns zeros.
+    pub fn accelerations_cached(&self, tree: &GpuBhTree, bodies: &[Body]) -> Vec<DVec3> {
+        let n = bodies.len();
+        if n == 0 || n != tree.n {
+            return vec![DVec3::ZERO; n];
+        }
         // Query in Morton order so neighboring GPU threads (same warp) traverse
         // spatially-overlapping parts of the tree — far less warp divergence and
         // far better memory coalescing than querying in arbitrary body order.
-        let order = tree.order();
-        let positions: Vec<[f32; 4]> = order
+        let positions: Vec<[f32; 4]> = tree
+            .order
             .iter()
             .map(|&i| {
                 let p = bodies[i].pos;
                 [p.x as f32, p.y as f32, p.z as f32, 0.0]
             })
             .collect();
-        let params = BhParams {
-            n: n as u32,
-            theta2: (theta * theta) as f32,
-            soft2: (softening * softening) as f32,
-            g: g as f32,
-        };
-
-        let node_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bh-nodes"),
-            contents: bytemuck::cast_slice(&nodes),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
         let pos_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("bh-positions"),
             contents: bytemuck::cast_slice(&positions),
@@ -418,11 +443,6 @@ impl GpuContext {
             size: out_size,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
-        });
-        let params_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bh-params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
         });
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bh-readback"),
@@ -437,7 +457,7 @@ impl GpuContext {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: node_buf.as_entire_binding(),
+                    resource: tree.node_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -449,7 +469,7 @@ impl GpuContext {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: params_buf.as_entire_binding(),
+                    resource: tree.params_buf.as_entire_binding(),
                 },
             ],
         });
@@ -481,13 +501,31 @@ impl GpuContext {
         let raw: &[[f32; 4]] = bytemuck::cast_slice(&data);
         // Results are in Morton (query) order; scatter back to body order.
         let mut result = vec![DVec3::ZERO; n];
-        for (k, &i) in order.iter().enumerate() {
+        for (k, &i) in tree.order.iter().enumerate() {
             let v = raw[k];
             result[i] = DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
         }
         drop(data);
         readback.unmap();
         result
+    }
+}
+
+/// A GPU-resident Barnes-Hut tree (uploaded node buffer + params + the Morton
+/// query order), returned by [`GpuContext::build_bh_tree`] and reused across
+/// frames via [`GpuContext::accelerations_cached`].
+pub struct GpuBhTree {
+    node_buf: wgpu::Buffer,
+    params_buf: wgpu::Buffer,
+    order: Vec<usize>,
+    n: usize,
+}
+
+impl GpuBhTree {
+    /// Number of bodies this tree was built for. A caller reusing the tree
+    /// should rebuild when the body count changes.
+    pub fn body_count(&self) -> usize {
+        self.n
     }
 }
 
