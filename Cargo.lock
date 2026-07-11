@@ -4929,6 +4929,7 @@ version = "0.1.0"
 dependencies = [
  "barnes-hut-core",
  "bevy",
+ "rayon",
 ]
 
 [[package]]

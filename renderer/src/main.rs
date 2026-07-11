@@ -29,6 +29,7 @@ use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::text::FontSize;
 use bevy::window::PrimaryWindow;
+use rayon::prelude::*;
 use std::collections::VecDeque;
 
 // --- Simulation constants (sim units, G = 1) -------------------------------
@@ -490,9 +491,10 @@ fn update_point_cloud(
     if let Some(VertexAttributeValues::Float32x3(positions)) =
         mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
     {
-        for (p, b) in positions.iter_mut().zip(&sim.bodies) {
-            *p = dvec_to_vec3(b.pos).to_array();
-        }
+        positions
+            .par_iter_mut()
+            .zip(sim.bodies.par_iter())
+            .for_each(|(p, b)| *p = dvec_to_vec3(b.pos).to_array());
     }
 }
 
@@ -719,18 +721,20 @@ fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
         stepper.acc = force(stepper, bodies);
     }
     // Kick (half), using the force from the end of the previous step.
-    for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
-        b.vel += *a * (0.5 * DT);
-    }
-    // Drift.
-    for b in bodies.iter_mut() {
-        b.pos += b.vel * DT;
-    }
+    half_kick(bodies, &stepper.acc);
+    // Drift (parallel over 1M bodies).
+    bodies.par_iter_mut().for_each(|b| b.pos += b.vel * DT);
     // New forces (against the reused tree), then the closing half-kick.
     stepper.acc = force(stepper, bodies);
-    for (b, a) in bodies.iter_mut().zip(&stepper.acc) {
-        b.vel += *a * (0.5 * DT);
-    }
+    half_kick(bodies, &stepper.acc);
+}
+
+/// Parallel half-kick: `v += a * dt/2` for every body.
+fn half_kick(bodies: &mut [Body], acc: &[DVec3]) {
+    bodies
+        .par_iter_mut()
+        .zip(acc.par_iter())
+        .for_each(|(b, a)| b.vel += *a * (0.5 * DT));
 }
 
 fn respawn_bodies(

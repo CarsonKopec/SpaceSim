@@ -9,6 +9,8 @@ edition = "2021"
 # sandbox binary.)
 barnes-hut-core = { path = "..", features = ["gpu"] }
 bevy = "0.19.0"
+# Parallelize the per-frame O(n) body loops (kick/drift/point-cloud update).
+rayon = "1"
 
 [[bin]]
 name = "spacesim"
