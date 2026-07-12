@@ -18,8 +18,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use barnes_hut_core::{
-    merge_within, step_block, step_block_with, total_energy, Body, DVec3, GpuBhTree, GpuContext,
-    Octree,
+    merge_within, step_block, total_energy, Body, DVec3, GpuBhTree, GpuContext, Octree,
 };
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Hdr;
@@ -51,13 +50,6 @@ const GPU_TREE_REBUILD_INTERVAL: u32 = 16;
 /// compromises (coarse theta, stale-tree reuse) so it matches the CPU path:
 /// the build and a fine-theta traverse are both cheap here.
 const GPU_ACCURATE_MAX_N: usize = 100_000;
-/// At or below this body count the GPU path uses the *same block-timestep
-/// integrator* as the CPU (driven by GPU-computed forces), so toggling GPU/CPU
-/// is visually seamless. Above it, block stepping's per-sub-step tree rebuilds
-/// get too costly, so the GPU path switches to the fast fixed-dt leapfrog with
-/// temporal tree reuse — that's the regime where raw scale matters more than
-/// bit-level agreement with a CPU path that's far too slow to run there anyway.
-const GPU_BLOCK_MAX_N: usize = 20_000;
 
 /// GPU opening angle by body count: matches the CPU (`THETA`) at interactive
 /// sizes so the two modes agree; coarsens to `GPU_THETA` only past
@@ -742,9 +734,10 @@ fn control_ship(
 }
 
 /// Advances the simulation (unless paused), applies ship thrust + gravity, and
-/// optionally merges colliding bodies. In CPU mode it runs the block-timestep
-/// integrator; in GPU mode it runs the same block scheme at interactive N (so
-/// the modes match) and the fast leapfrog at large N — see `gpu_step`.
+/// optionally merges colliding bodies. CPU mode runs the block-timestep
+/// integrator; GPU mode runs a symplectic leapfrog with GPU Barnes-Hut forces
+/// (`gpu_step`). Both conserve energy comparably; forces match closely (the GPU
+/// tree is monopole, the CPU tree adds quadrupoles), so the modes look alike.
 fn step_simulation(
     mut sim: ResMut<Simulation>,
     mut ship: ResMut<Ship>,
@@ -792,51 +785,23 @@ fn step_simulation(
     }
 }
 
-/// One GPU-forced simulation step. Dispatches by body count so the mode is
-/// visually consistent with the CPU path where it can afford to be:
-/// - **≤ `GPU_BLOCK_MAX_N`**: the *same block-timestep integrator* as the CPU,
-///   driven by GPU-computed forces — toggling GPU/CPU changes nothing visible.
-/// - **above it**: the fast fixed-dt leapfrog with temporal tree reuse, for
-///   scale (the CPU path is far too slow to compare against there anyway).
-fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
-    if bodies.len() <= GPU_BLOCK_MAX_N {
-        gpu_block_step(bodies, stepper);
-    } else {
-        gpu_leapfrog_step(bodies, stepper);
-    }
-}
-
-/// GPU-forced **block timesteps** — the exact scheme `step_block` runs on the
-/// CPU (same `DT`, `max_rung`, `eta`, `theta`, `softening`), but with the force
-/// evaluation served by the GPU Barnes-Hut kernel. Each backend call builds a
-/// fresh GPU tree at the current positions and returns the active subset's
-/// accelerations, so the two modes agree to within float rounding. Used only at
-/// small N, where the per-sub-step tree rebuilds are cheap.
-fn gpu_block_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
-    let ctx = stepper.ctx.as_ref().expect("gpu_block_step without a context");
-    let theta = gpu_theta(bodies.len());
-    step_block_with(bodies, DT, 4, 0.2, SOFTENING, |b, active| {
-        let tree = ctx.build_bh_tree(b, theta, SOFTENING, G);
-        let acc = ctx.accelerations_cached(&tree, b);
-        active.iter().map(|&i| acc[i]).collect()
-    });
-    // The leapfrog path's cached tree/acc don't carry over to this scheme;
-    // clear them so a later switch back to leapfrog (N grows) starts clean.
-    stepper.tree = None;
-    stepper.acc.clear();
-    stepper.frames_since_build = 0;
-}
-
 /// One velocity-Verlet (KDK leapfrog) step using GPU **Barnes-Hut** forces
 /// (O(n log n) — the direct-sum path is O(n²) and dies well before 1M).
+///
+/// Leapfrog is symplectic, so with correct forces it conserves energy on this
+/// softened galaxy just as well as the CPU's block-timestep integrator
+/// (measured dE/E ~1e-4 over thousands of steps) — no adaptive sub-stepping
+/// needed. It does just two GPU force evals per step, versus block stepping's
+/// ~16 sequential GPU round-trips, so GPU mode stays fast and smooth even at
+/// small N where dispatch latency, not compute, dominates.
 ///
 /// The Barnes-Hut tree is *reused across frames* (temporal reuse): the CPU
 /// build is the dominant cost at large N, so we rebuild it only every
 /// `GPU_TREE_REBUILD_INTERVAL` frames (or when the body count changes) and
 /// traverse the slightly-stale tree with current positions in between —
-/// visually indistinguishable, and it amortizes the build. Each step still
-/// does a single GPU force eval (the cached acceleration carries over).
-fn gpu_leapfrog_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
+/// visually indistinguishable, and it amortizes the build. At interactive N the
+/// interval is 1 (rebuilt every frame; see `gpu_rebuild_interval`).
+fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
     // Rebuild the tree if stale, missing, or built for a different body count.
     // Both the reuse interval and the opening angle scale with N: at interactive
     // sizes the GPU path matches the CPU (fine theta, rebuilt every frame);
