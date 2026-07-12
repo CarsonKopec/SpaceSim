@@ -29,7 +29,9 @@ gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 rand = "0.8"
 
 [profile.release]
-lto = true
+# Thin LTO: nearly the runtime of full LTO but links far faster (matters with
+# the whole Bevy engine in the renderer).
+lto = "thin"
 opt-level = 3
 
 # Bevy (in the `renderer` crate) is unusably slow in a fully-unoptimized debug

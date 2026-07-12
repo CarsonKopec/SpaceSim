@@ -84,26 +84,33 @@ impl Octree {
     /// simulating in (many N-body codes just use G = 1 and pick mass/length/
     /// time units to match, rather than SI).
     pub fn build(bodies: &[Body], theta: f64, softening: f64, g: f64) -> Self {
+        let mut tree = Self::build_monopole(bodies, theta, softening, g);
+        tree.finalize_quadrupoles(bodies);
+        tree
+    }
+
+    /// Builds the tree *without* the quadrupole pass. The GPU traversal is
+    /// monopole-only, so computing the per-node quadrupole tensors (a sweep
+    /// over every internal node) would be pure waste for it — skipping it is a
+    /// free speedup on the GPU path at large N.
+    pub(crate) fn build_monopole(bodies: &[Body], theta: f64, softening: f64, g: f64) -> Self {
         let (center, half_width) = bounding_cube(bodies);
-        let mut tree = Octree {
-            nodes: vec![Node::new_empty(center, half_width)],
-            order: morton_order(bodies, center, half_width),
-            theta,
-            softening,
-            g,
-        };
         // Insert in Z-order (Morton) rather than array order (roadmap #4).
         // Spatially-near bodies then get inserted consecutively, so the parent
         // nodes they share are hot in cache during the build, and the arena
         // ends up laid out roughly along the space-filling curve — which is
-        // also the standard precondition for a GPU-friendly stackless
-        // traversal later. Ordering does not change the resulting tree (the
-        // partition is fixed by position), only the memory-access pattern.
-        for i in 0..tree.order.len() {
-            tree.insert(0, tree.order[i], bodies, 0);
+        // also the standard precondition for the GPU-friendly traversal.
+        // Ordering does not change the resulting tree (the partition is fixed
+        // by position), only the memory-access pattern.
+        let order = morton_order(bodies, center, half_width);
+        let nodes = build_arena(bodies, &order, center, half_width);
+        Octree {
+            nodes,
+            order,
+            theta,
+            softening,
+            g,
         }
-        tree.finalize_quadrupoles(bodies);
-        tree
     }
 
     /// Acceleration on every body, the cache-friendly way: queries are issued
@@ -172,72 +179,6 @@ impl Octree {
             }
             self.nodes[idx].quad = q;
         }
-    }
-
-    fn insert(&mut self, node_idx: usize, body_idx: usize, bodies: &[Body], depth: u32) {
-        let b = bodies[body_idx];
-
-        // Every node on the path from root to the body's eventual leaf
-        // accumulates its mass and center-of-mass incrementally. This is
-        // the standard trick that avoids a separate bottom-up pass.
-        {
-            let node = &mut self.nodes[node_idx];
-            let new_mass = node.mass + b.mass;
-            node.com = (node.com * node.mass + b.pos * b.mass) / new_mass;
-            node.mass = new_mass;
-        }
-
-        if self.nodes[node_idx].is_subdivided() {
-            let center = self.nodes[node_idx].center;
-            let oct = octant_index(center, b.pos);
-            let child = self.get_or_create_child(node_idx, oct);
-            self.insert(child, body_idx, bodies, depth + 1);
-            return;
-        }
-
-        if let Some(existing) = self.nodes[node_idx].body {
-            if depth >= MAX_DEPTH {
-                // Give up separating these bodies. This node stays a "leaf"
-                // pointing at `existing`, but its mass/com (updated above)
-                // now represents both bodies merged. Known limitation: if
-                // you later query force *on* `body_idx` specifically with
-                // self-exclusion, this node won't recognize `body_idx` as
-                // present (only `existing` is recorded) — in practice this
-                // only matters for near-perfectly-coincident bodies, which
-                // is already a degenerate case softening doesn't fully cover.
-                return;
-            }
-            self.nodes[node_idx].body = None;
-            self.nodes[node_idx].subdivided = true;
-            let center = self.nodes[node_idx].center;
-
-            let existing_pos = bodies[existing].pos;
-            let oct_existing = octant_index(center, existing_pos);
-            let child_existing = self.get_or_create_child(node_idx, oct_existing);
-            self.insert(child_existing, existing, bodies, depth + 1);
-
-            let oct_new = octant_index(center, b.pos);
-            let child_new = self.get_or_create_child(node_idx, oct_new);
-            self.insert(child_new, body_idx, bodies, depth + 1);
-            return;
-        }
-
-        self.nodes[node_idx].body = Some(body_idx);
-    }
-
-    fn get_or_create_child(&mut self, node_idx: usize, octant: usize) -> usize {
-        let existing = self.nodes[node_idx].children[octant];
-        if existing != NONE {
-            return existing as usize;
-        }
-        let center = self.nodes[node_idx].center;
-        let half_width = self.nodes[node_idx].half_width;
-        let new_center = child_center(center, half_width, octant);
-        let child = Node::new_empty(new_center, half_width * 0.5);
-        let idx = self.nodes.len();
-        self.nodes.push(child);
-        self.nodes[node_idx].children[octant] = idx as u32;
-        idx
     }
 
     /// Gravitational acceleration at `pos` due to everything in the tree.
@@ -328,6 +269,7 @@ impl Octree {
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
+
 }
 
 /// Outer product `a b^T` as a 3x3 matrix (element `(i,j) = a_i b_j`).
@@ -335,31 +277,77 @@ fn outer(a: DVec3, b: DVec3) -> DMat3 {
     DMat3::from_cols(a * b.x, a * b.y, a * b.z)
 }
 
+/// Number of levels the 21-bit-per-axis Morton code resolves. The octant at
+/// level `d` (0 = coarsest) lives in code bits `3*(MORTON_LEVELS-1-d) ..+3`.
+const MORTON_LEVELS: u32 = 21;
+
+/// The 63-bit Morton (Z-order) code of a point in the bounding cube, quantized
+/// to [`MORTON_LEVELS`] bits per axis. Factored out so the GPU tree build can
+/// partition cells by the *same* code bits the sort used — deriving octants
+/// from a fresh float comparison instead (as `octant_index` does) disagrees
+/// with the quantization exactly on cell-center planes, which mis-sorts a body
+/// sitting on one (e.g. a massive core at the domain center) into a cell that
+/// doesn't contain it.
+fn morton_code(p: DVec3, center: DVec3, half_width: f64) -> u64 {
+    let min = center - DVec3::splat(half_width);
+    let scale = 1.0 / (2.0 * half_width);
+    let max_q = ((1u64 << MORTON_LEVELS) - 1) as f64;
+    let q = |v: f64| -> u64 {
+        // `bounding_cube` pads the cube slightly so every body maps into [0,1);
+        // clamp defensively anyway against fp edge cases.
+        ((v * scale).clamp(0.0, 1.0) * max_q) as u64
+    };
+    let x = q(p.x - min.x);
+    let y = q(p.y - min.y);
+    let z = q(p.z - min.z);
+    split3(x) | (split3(y) << 1) | (split3(z) << 2)
+}
+
+/// The octant (0..8) a Morton `code` selects at tree `depth` — the three
+/// interleaved axis bits for that level, matching `octant_index`'s bit layout
+/// (x→1, y→2, z→4).
+fn morton_octant(code: u64, depth: u32) -> usize {
+    let level = MORTON_LEVELS - 1 - depth;
+    ((code >> (3 * level)) & 7) as usize
+}
+
 /// Returns body indices sorted by their Morton (Z-order) code within the
 /// bounding cube. Positions are quantized to 21 bits per axis (so the three
 /// interleaved axes fit in a 63-bit `u64`), which is far finer than any tree
 /// depth we reach, so the ordering is effectively exact for our purposes.
 fn morton_order(bodies: &[Body], center: DVec3, half_width: f64) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..bodies.len()).collect();
     if bodies.len() < 2 {
-        return order;
+        return (0..bodies.len()).collect();
     }
-    let min = center - DVec3::splat(half_width);
-    let scale = 1.0 / (2.0 * half_width);
-    let max_q = ((1u64 << 21) - 1) as f64;
-    let code = |p: DVec3| -> u64 {
-        let q = |v: f64| -> u64 {
-            // `bounding_cube` pads the cube slightly so every body maps into
-            // [0,1); clamp defensively anyway against fp edge cases.
-            ((v * scale).clamp(0.0, 1.0) * max_q) as u64
-        };
-        let x = q(p.x - min.x);
-        let y = q(p.y - min.y);
-        let z = q(p.z - min.z);
-        split3(x) | (split3(y) << 1) | (split3(z) << 2)
-    };
-    order.sort_unstable_by_key(|&i| code(bodies[i].pos));
-    order
+    morton_sorted(bodies, center, half_width)
+        .into_iter()
+        .map(|(_, i)| i as usize)
+        .collect()
+}
+
+/// Sorted `(morton_code, body_index)` pairs — the shared core of
+/// [`morton_order`]. Exposed so the GPU tree build can keep the codes (which it
+/// needs to partition cells) instead of recomputing them: recomputing meant a
+/// second pass of `morton_code(bodies[i].pos)` in *sorted* order — a random
+/// gather over `bodies` that was cache-bound and, at 1M, the single biggest
+/// chunk of the build (~55 ms). The codes fall out of the sort for free.
+fn morton_sorted(bodies: &[Body], center: DVec3, half_width: f64) -> Vec<(u64, u32)> {
+    // Compute each body's Morton code ONCE (in body order — sequential, cache
+    // friendly), then sort (code, index) pairs. (`sort_by_key` would recompute
+    // the code on every comparison — O(n log n) code evaluations.)
+    let mut keyed: Vec<(u64, u32)> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (morton_code(b.pos, center, half_width), i as u32))
+        .collect();
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        keyed.par_sort_unstable();
+    }
+    #[cfg(not(feature = "parallel"))]
+    keyed.sort_unstable();
+    keyed
 }
 
 /// Spreads a 21-bit integer so its bits occupy every third position, ready to
@@ -373,6 +361,225 @@ fn split3(x: u64) -> u64 {
     x = (x | x << 4) & 0x10c30c30c30c30c3;
     x = (x | x << 2) & 0x1249249249249249;
     x
+}
+
+/// Inserts one body into an arena (see `Octree::build` for the algorithm).
+/// Free function so subtrees can be built into standalone arenas in parallel.
+fn insert_into(nodes: &mut Vec<Node>, node_idx: usize, body_idx: usize, bodies: &[Body], depth: u32) {
+    let b = bodies[body_idx];
+
+    // Accumulate mass and center-of-mass on every node along the path.
+    {
+        let node = &mut nodes[node_idx];
+        let new_mass = node.mass + b.mass;
+        node.com = (node.com * node.mass + b.pos * b.mass) / new_mass;
+        node.mass = new_mass;
+    }
+
+    if nodes[node_idx].is_subdivided() {
+        let center = nodes[node_idx].center;
+        let oct = octant_index(center, b.pos);
+        let child = get_or_create_child_in(nodes, node_idx, oct);
+        insert_into(nodes, child, body_idx, bodies, depth + 1);
+        return;
+    }
+
+    if let Some(existing) = nodes[node_idx].body {
+        if depth >= MAX_DEPTH {
+            // Coincident bodies past MAX_DEPTH: leave merged in this leaf (see
+            // the note in the original method — same limitation).
+            return;
+        }
+        nodes[node_idx].body = None;
+        nodes[node_idx].subdivided = true;
+        let center = nodes[node_idx].center;
+
+        let existing_pos = bodies[existing].pos;
+        let oct_existing = octant_index(center, existing_pos);
+        let child_existing = get_or_create_child_in(nodes, node_idx, oct_existing);
+        insert_into(nodes, child_existing, existing, bodies, depth + 1);
+
+        let oct_new = octant_index(center, b.pos);
+        let child_new = get_or_create_child_in(nodes, node_idx, oct_new);
+        insert_into(nodes, child_new, body_idx, bodies, depth + 1);
+        return;
+    }
+
+    nodes[node_idx].body = Some(body_idx);
+}
+
+fn get_or_create_child_in(nodes: &mut Vec<Node>, node_idx: usize, octant: usize) -> usize {
+    let existing = nodes[node_idx].children[octant];
+    if existing != NONE {
+        return existing as usize;
+    }
+    let center = nodes[node_idx].center;
+    let half_width = nodes[node_idx].half_width;
+    let new_center = child_center(center, half_width, octant);
+    let child = Node::new_empty(new_center, half_width * 0.5);
+    let idx = nodes.len();
+    nodes.push(child);
+    nodes[node_idx].children[octant] = idx as u32;
+    idx
+}
+
+/// Builds the node arena for `bodies` (indices given in Morton `order`).
+/// Parallelizes construction when the `parallel` feature is on and N is large.
+fn build_arena(bodies: &[Body], order: &[usize], center: DVec3, half_width: f64) -> Vec<Node> {
+    #[cfg(feature = "parallel")]
+    {
+        if order.len() >= PARALLEL_BUILD_MIN {
+            return build_arena_parallel(bodies, order, center, half_width);
+        }
+    }
+    build_arena_sequential(bodies, order, center, half_width)
+}
+
+fn build_arena_sequential(
+    bodies: &[Body],
+    order: &[usize],
+    center: DVec3,
+    half_width: f64,
+) -> Vec<Node> {
+    // ~1.5 nodes/body for a well-spread cloud; over-reserve to avoid reallocs.
+    let mut nodes = Vec::with_capacity(order.len() * 2 + 1);
+    nodes.push(Node::new_empty(center, half_width));
+    for &i in order {
+        insert_into(&mut nodes, 0, i, bodies, 0);
+    }
+    nodes
+}
+
+/// Depth at which the tree is split for parallel construction: 8^SPLIT_DEPTH
+/// top cells, each an independent subtree.
+#[cfg(feature = "parallel")]
+const SPLIT_DEPTH: usize = 3;
+/// Below this body count the parallel build's overhead isn't worth it.
+#[cfg(feature = "parallel")]
+const PARALLEL_BUILD_MIN: usize = 50_000;
+
+/// Parallel tree build. Morton order equals octant-path order, so bodies
+/// sharing a depth-`SPLIT_DEPTH` cell are contiguous; each cell's subtree is
+/// built independently (rayon), then the small shared top is assembled and the
+/// subtrees are stitched in. The `children > parent` arena invariant is
+/// preserved (top nodes get the lowest indices), so the quadrupole sweep still
+/// works.
+#[cfg(feature = "parallel")]
+fn build_arena_parallel(
+    bodies: &[Body],
+    order: &[usize],
+    center: DVec3,
+    half_width: f64,
+) -> Vec<Node> {
+    use rayon::prelude::*;
+
+    struct Cell {
+        path: [usize; SPLIT_DEPTH],
+        center: DVec3,
+        hw: f64,
+        start: usize,
+        end: usize,
+    }
+
+    // 1. Partition the sorted bodies into contiguous cell ranges.
+    let mut cells: Vec<Cell> = Vec::new();
+    let mut k = 0usize;
+    while k < order.len() {
+        let (path, cc, chw) = cell_of(bodies[order[k]].pos, center, half_width);
+        let start = k;
+        k += 1;
+        while k < order.len() {
+            let (p2, _, _) = cell_of(bodies[order[k]].pos, center, half_width);
+            if p2 != path {
+                break;
+            }
+            k += 1;
+        }
+        cells.push(Cell { path, center: cc, hw: chw, start, end: k });
+    }
+
+    // 2. Build each cell's subtree in parallel.
+    let subtrees: Vec<Vec<Node>> = cells
+        .par_iter()
+        .map(|c| {
+            let mut nodes = Vec::with_capacity((c.end - c.start) * 2 + 1);
+            nodes.push(Node::new_empty(c.center, c.hw));
+            for &i in &order[c.start..c.end] {
+                insert_into(&mut nodes, 0, i, bodies, SPLIT_DEPTH as u32);
+            }
+            nodes
+        })
+        .collect();
+
+    // 3. Build the shared top (levels 0..SPLIT_DEPTH-1) first, so top nodes take
+    //    the lowest indices. Record each cell's parent node + final octant.
+    let mut nodes = vec![Node::new_empty(center, half_width)];
+    let mut parents: Vec<(usize, usize)> = Vec::with_capacity(cells.len());
+    for c in &cells {
+        let mut cur = 0usize;
+        for &oct in c.path.iter().take(SPLIT_DEPTH - 1) {
+            nodes[cur].subdivided = true;
+            cur = get_or_create_child_in(&mut nodes, cur, oct);
+        }
+        nodes[cur].subdivided = true;
+        parents.push((cur, c.path[SPLIT_DEPTH - 1]));
+    }
+    let top_count = nodes.len();
+
+    // 4. Append each subtree (offsetting its child indices) and link it in.
+    for (subtree, &(parent, last_oct)) in subtrees.into_iter().zip(parents.iter()) {
+        let base = nodes.len() as u32;
+        for mut node in subtree {
+            for ch in node.children.iter_mut() {
+                if *ch != NONE {
+                    *ch += base;
+                }
+            }
+            nodes.push(node);
+        }
+        nodes[parent].children[last_oct] = base;
+    }
+
+    // 5. The subtree nodes carry correct mass/com (from insert); the top nodes
+    //    don't. Fill them bottom-up (children already correct or higher-indexed).
+    for idx in (0..top_count).rev() {
+        if !nodes[idx].subdivided {
+            continue;
+        }
+        let mut mass = 0.0;
+        let mut com = DVec3::ZERO;
+        for c in 0..8 {
+            let ch = nodes[idx].children[c];
+            if ch != NONE {
+                let cm = nodes[ch as usize].mass;
+                mass += cm;
+                com += nodes[ch as usize].com * cm;
+            }
+        }
+        if mass > 0.0 {
+            com /= mass;
+        }
+        nodes[idx].mass = mass;
+        nodes[idx].com = com;
+    }
+
+    nodes
+}
+
+/// Descends `SPLIT_DEPTH` levels from the root to find a position's top cell:
+/// the octant path plus that cell's center and half-width.
+#[cfg(feature = "parallel")]
+fn cell_of(pos: DVec3, root_center: DVec3, root_hw: f64) -> ([usize; SPLIT_DEPTH], DVec3, f64) {
+    let mut c = root_center;
+    let mut hw = root_hw;
+    let mut path = [0usize; SPLIT_DEPTH];
+    for slot in path.iter_mut() {
+        let oct = octant_index(c, pos);
+        *slot = oct;
+        c = child_center(c, hw, oct);
+        hw *= 0.5;
+    }
+    (path, c, hw)
 }
 
 fn octant_index(center: DVec3, p: DVec3) -> usize {
@@ -413,4 +620,201 @@ fn bounding_cube(bodies: &[Body]) -> (DVec3, f64) {
     // ambiguous octant classification.
     let half_width = extent * 0.5 * 1.001 + 1e-9;
     (center, half_width)
+}
+
+/// Builds the GPU Barnes-Hut node array **directly**, top-down from the
+/// Morton-sorted bodies, bucketing any range of `<= bucket_size` bodies into a
+/// single leaf. Because Morton order equals octant-path order, each cell's
+/// bodies are a contiguous range that partitions into 8 contiguous octant
+/// sub-ranges by a single scan. This builds the (~`bucket_size`× smaller)
+/// bucketed tree in one pass — far faster than building a full single-body-leaf
+/// octree and collapsing it, which is the point at 1M. Nodes come out in DFS
+/// order (children after parent). Returns `(nodes, morton_order)`.
+#[cfg(feature = "gpu")]
+pub(crate) fn build_gpu_tree(
+    bodies: &[Body],
+    bucket_size: usize,
+) -> (Vec<crate::gpu::GpuNode>, Vec<usize>) {
+    let (center, half_width) = bounding_cube(bodies);
+    // Sort once; keep both the order and the codes. Recomputing the codes here
+    // (in sorted order) was a cache-bound random gather over `bodies` — at 1M
+    // the single biggest chunk of the build (~55 ms). Now they come free.
+    let keyed = morton_sorted(bodies, center, half_width);
+    let order: Vec<usize> = keyed.iter().map(|&(_, i)| i as usize).collect();
+    let codes: Vec<u64> = keyed.iter().map(|&(c, _)| c).collect();
+    let mut out = Vec::new();
+    if !order.is_empty() {
+        build_gpu_node(
+            bodies,
+            &order,
+            &codes,
+            0,
+            order.len(),
+            center,
+            half_width,
+            0,
+            bucket_size,
+            &mut out,
+        );
+    }
+    (out, order)
+}
+
+/// Emits node for bodies `order[lo..hi]` (a cell at `center`/`half_width`) and
+/// its subtree; returns `(emitted_index, com, mass)`.
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_arguments)]
+fn build_gpu_node(
+    bodies: &[Body],
+    order: &[usize],
+    codes: &[u64],
+    lo: usize,
+    hi: usize,
+    center: DVec3,
+    half_width: f64,
+    depth: u32,
+    bucket_size: usize,
+    out: &mut Vec<crate::gpu::GpuNode>,
+) -> (u32, DVec3, f64) {
+    let my = out.len() as u32;
+    out.push(crate::gpu::GpuNode {
+        com: [0.0; 3],
+        mass: 0.0,
+        half_width: half_width as f32,
+        is_leaf: 1,
+        body_start: lo as u32,
+        body_count: (hi - lo) as u32,
+        children: [NONE; 8],
+    });
+
+    // Bucket leaf: small enough, or the Morton code can no longer discriminate
+    // (bodies within one finest quantization cell — effectively coincident).
+    if hi - lo <= bucket_size || depth >= MORTON_LEVELS {
+        let mut mass = 0.0;
+        let mut com = DVec3::ZERO;
+        for &i in &order[lo..hi] {
+            let b = bodies[i];
+            com += b.pos * b.mass;
+            mass += b.mass;
+        }
+        if mass > 0.0 {
+            com /= mass;
+        }
+        out[my as usize].com = [com.x as f32, com.y as f32, com.z as f32];
+        out[my as usize].mass = mass as f32;
+        return (my, com, mass);
+    }
+
+    // Partition [lo,hi) into 8 contiguous octant sub-ranges using the Morton
+    // code bits for this depth. Because the range already shares all higher
+    // bits and the codes are sorted, this octant is non-decreasing across it —
+    // and, being the same bits the sort used, it never disagrees with the
+    // geometry (unlike a fresh `octant_index` float compare, which mis-sorts a
+    // body sitting exactly on a cell-center plane).
+    let mut bounds = [lo; 9];
+    let mut k = lo;
+    for (oct, slot) in bounds.iter_mut().enumerate().take(8) {
+        *slot = k;
+        while k < hi && morton_octant(codes[k], depth) == oct {
+            k += 1;
+        }
+    }
+    bounds[8] = hi;
+
+    let mut children = [NONE; 8];
+    let mut mass = 0.0;
+    let mut com = DVec3::ZERO;
+    for oct in 0..8 {
+        let (clo, chi) = (bounds[oct], bounds[oct + 1]);
+        if chi > clo {
+            let cc = child_center(center, half_width, oct);
+            let (cidx, ccom, cmass) = build_gpu_node(
+                bodies,
+                order,
+                codes,
+                clo,
+                chi,
+                cc,
+                half_width * 0.5,
+                depth + 1,
+                bucket_size,
+                out,
+            );
+            children[oct] = cidx;
+            com += ccom * cmass;
+            mass += cmass;
+        }
+    }
+    if mass > 0.0 {
+        com /= mass;
+    }
+    let node = &mut out[my as usize];
+    node.com = [com.x as f32, com.y as f32, com.z as f32];
+    node.mass = mass as f32;
+    node.is_leaf = 0;
+    node.body_start = 0;
+    node.body_count = 0;
+    node.children = children;
+    (my, com, mass)
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod parallel_build_tests {
+    use super::*;
+
+    /// The parallel build must produce the same forces as the sequential build.
+    /// (Node *counts* can differ — the parallel path forces sparse bodies down
+    /// to SPLIT_DEPTH, adding single-child chains — but those chains carry the
+    /// same center of mass, so accelerations are identical.)
+    #[test]
+    fn parallel_build_matches_sequential() {
+        let n = 60_000; // above PARALLEL_BUILD_MIN, so build_arena would go parallel
+        let mut seed = 0x1234_5678u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64) - 1.0
+        };
+        let bodies: Vec<Body> = (0..n)
+            .map(|_| {
+                Body::new(
+                    DVec3::new(rnd() * 500.0, rnd() * 500.0, rnd() * 500.0),
+                    DVec3::ZERO,
+                    rnd() + 1.5,
+                )
+            })
+            .collect();
+
+        let (center, hw) = bounding_cube(&bodies);
+        let order = morton_order(&bodies, center, hw);
+        let seq = build_arena_sequential(&bodies, &order, center, hw);
+        let par = build_arena_parallel(&bodies, &order, center, hw);
+
+        let make = |nodes| {
+            let mut t = Octree {
+                nodes,
+                order: order.clone(),
+                theta: 0.5,
+                softening: 1e-2,
+                g: 1.0,
+            };
+            t.finalize_quadrupoles(&bodies);
+            t
+        };
+        let tree_seq = make(seq);
+        let tree_par = make(par);
+
+        // Total mass at the root must match tightly.
+        assert!((tree_seq.nodes[0].mass - tree_par.nodes[0].mass).abs() < 1e-6);
+
+        let mut max_rel = 0.0f64;
+        for &i in order.iter().step_by(311) {
+            let a = tree_seq.acceleration_at(bodies[i].pos, Some(i));
+            let b = tree_par.acceleration_at(bodies[i].pos, Some(i));
+            max_rel = max_rel.max((a - b).length() / b.length().max(1e-9));
+        }
+        assert!(
+            max_rel < 1e-6,
+            "parallel build accelerations differ from sequential: {max_rel}"
+        );
+    }
 }

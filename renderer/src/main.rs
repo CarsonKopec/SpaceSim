@@ -1,50 +1,135 @@
-//! Interactive Bevy renderer for `barnes-hut-core`.
+//! Interactive Bevy renderer / sandbox for `barnes-hut-core`.
 //!
 //! Steps an N-body simulation live on the CPU core each frame and draws every
-//! body as a bloom-lit emissive sphere colored by speed, with motion trails, a
-//! HUD, and keyboard controls. Two scenarios ship: a single rotating galaxy and
-//! a two-galaxy collision.
+//! body as a bloom-lit emissive sphere colored by speed, with motion trails and
+//! a HUD. Interactive: fly a thruster ship, spawn bodies, inspect and follow
+//! individual bodies, control time, and switch between four scenarios.
 //!
-//! Controls: left-drag orbits, scroll zooms, `Space` pauses, `R` resets,
-//! `M` toggles merging (bodies eat each other), `T` toggles trails, `1`/`2`
-//! switch scenarios.
+//! Controls:
+//!   Left-drag orbit · scroll zoom · left-click select
+//!   Right-drag on the disk plane: spawn a body (drag sets its velocity)
+//!   WASD fly the ship (camera-relative)
+//!   Space pause · `.` single-step · `[` `]` slower/faster
+//!   F cycle camera focus (origin → ship → selected)
+//!   M merge · T trails · R reset · 1/2/3/4 scenarios
 
-use barnes_hut_core::{merge_within, step_block, Body, DVec3};
+// Bevy systems routinely take many parameters and use nested query filter
+// types; both are idiomatic here, not smells.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
+use barnes_hut_core::{
+    merge_within, step_block, total_energy, Body, DVec3, GpuBhTree, GpuContext, Octree,
+};
+use bevy::asset::RenderAssetUsages;
 use bevy::camera::Hdr;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
+use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::text::FontSize;
+use bevy::window::PrimaryWindow;
+use rayon::prelude::*;
 use std::collections::VecDeque;
 
 // --- Simulation constants (sim units, G = 1) -------------------------------
 const G: f64 = 1.0;
 const SOFTENING: f64 = 0.6;
 const THETA: f64 = 0.6;
+/// Coarse opening angle used by the GPU path *only at huge N*: past ~100k a
+/// larger theta is visually indistinguishable but visits far fewer nodes per
+/// body. At interactive sizes the GPU path uses the same `THETA` as the CPU so
+/// the two modes match (see `gpu_theta`).
+const GPU_THETA: f64 = 1.5;
+/// Frames the GPU Barnes-Hut tree is reused before rebuilding, *at huge N*. The
+/// CPU build dominates there and bodies drift little per frame, so a slightly
+/// stale tree is visually fine and amortizes the build. At interactive sizes the
+/// tree is rebuilt every frame instead (see `gpu_rebuild_interval`).
+const GPU_TREE_REBUILD_INTERVAL: u32 = 16;
+/// Below this body count the GPU path drops its large-N performance
+/// compromises (coarse theta, stale-tree reuse) so it matches the CPU path:
+/// the build and a fine-theta traverse are both cheap here.
+const GPU_ACCURATE_MAX_N: usize = 100_000;
+
+/// GPU opening angle by body count: matches the CPU (`THETA`) at interactive
+/// sizes so the two modes agree; coarsens to `GPU_THETA` only past
+/// `GPU_ACCURATE_MAX_N`, where a tighter angle would be too slow.
+fn gpu_theta(n: usize) -> f64 {
+    if n <= GPU_ACCURATE_MAX_N {
+        THETA
+    } else {
+        GPU_THETA
+    }
+}
+
+/// How many frames the GPU tree is reused before rebuilding. Rebuild every
+/// frame only while bodies are drawn as individual spheres (`<= POINT_CLOUD_N`),
+/// where a stale tree could show on fast inner bodies — and the build is cheap
+/// there anyway. In the point-cloud regime the per-frame *build* (CPU
+/// construction + a multi-MB node-buffer upload) is the dominant cost, far more
+/// than the traverse, so reuse the tree for several frames; at that density the
+/// staleness is invisible.
+fn gpu_rebuild_interval(n: usize) -> u32 {
+    if n <= POINT_CLOUD_N {
+        1
+    } else {
+        GPU_TREE_REBUILD_INTERVAL
+    }
+}
 const DT: f64 = 0.02;
 const MERGE_DISTANCE: f64 = 1.0;
-/// A body this heavy or heavier is drawn as a bright "core" rather than a disk
-/// star. Comfortably below either scenario's central mass, above any disk body.
 const CORE_MASS_THRESHOLD: f64 = 4_000.0;
+const SHIP_THRUST: f64 = 40.0;
+const SPAWN_MASS: f64 = 80.0;
+const SPAWN_VEL_SCALE: f64 = 0.6;
+const MAX_STEPS_PER_FRAME: u32 = 8;
+/// Above this body count the ship stops sampling gravity (its per-step CPU tree
+/// build would otherwise double the frame's build cost); it coasts on thrust.
+const SHIP_GRAVITY_MAX_N: usize = 40_000;
 
 // Rendering.
 const TRAIL_LEN: usize = 14;
+/// Above this body count the O(n^2) energy readout is skipped (momentum, O(n),
+/// still shows) so the HUD never becomes the bottleneck at scale.
+const CONSERVATION_MAX_N: usize = 6000;
+/// Above this body count trails are auto-suppressed: thousands of gizmo
+/// linestrips are both a big per-frame cost and visual mush at that density.
+const TRAIL_MAX_N: usize = 4000;
+/// At or below this count bodies render as individual bloom-lit spheres; above
+/// it, they render as a single updated point cloud — one mesh instead of N ECS
+/// entities. Measured: this does *not* raise FPS (the GPU O(n²) force eval is
+/// the bottleneck at these counts, not rendering), and spheres are actually a
+/// touch faster in the interactive range — so the switch happens only past the
+/// point where per-entity ECS/memory overhead would otherwise dominate, which
+/// is what lets 100k–200k bodies run at all.
+const POINT_CLOUD_N: usize = 50_000;
 const SPEED_COLOR_MAX: f64 = 80.0;
 const SPEED_BUCKETS: usize = 32;
 
-/// The live simulation state, stepped once per frame.
+/// The live simulation state, stepped once (or more) per frame.
 #[derive(Resource)]
 struct Simulation {
     bodies: Vec<Body>,
 }
 
-/// Runtime toggles driven by the keyboard.
+/// Player-controlled probe. Kept out of `Simulation::bodies` (so merges and
+/// resets can't reshuffle its index): it feels the galaxy's gravity via an
+/// on-the-fly tree query but is light enough not to perturb it back.
+#[derive(Resource)]
+struct Ship {
+    body: Body,
+    thrust: DVec3,
+}
+
+/// Runtime toggles and time control.
 #[derive(Resource)]
 struct Controls {
     paused: bool,
     merging: bool,
     trails: bool,
+    gpu: bool,
+    steps_per_frame: u32,
+    single_step: bool,
 }
 
 impl Default for Controls {
@@ -53,51 +138,130 @@ impl Default for Controls {
             paused: false,
             merging: false,
             trails: true,
+            gpu: false,
+            steps_per_frame: 1,
+            single_step: false,
         }
     }
 }
 
-/// Which initial condition is active (1 = galaxy, 2 = collision).
+/// GPU stepping state. `ctx` is `None` when no GPU adapter is available — the
+/// app then falls back to CPU stepping. `acc` caches the last acceleration so
+/// leapfrog reuses one force eval per step. `tree` is a GPU-resident Barnes-Hut
+/// tree reused across several frames (temporal reuse) so the dominant CPU build
+/// cost is amortized; it's rebuilt every `GPU_TREE_REBUILD_INTERVAL` frames or
+/// whenever the body count changes.
+#[derive(Resource, Default)]
+struct GpuStepper {
+    ctx: Option<GpuContext>,
+    acc: Vec<DVec3>,
+    tree: Option<GpuBhTree>,
+    frames_since_build: u32,
+}
+
+/// Wall-clock time the last physics step took (the `step_simulation` system),
+/// so the perf log can separate physics cost from the rest of the frame
+/// (rendering, ECS, etc.). Milliseconds.
+#[derive(Resource, Default)]
+struct PhysicsPerf {
+    step_ms: f64,
+}
+
+/// Currently selected body index (from left-click picking), if any.
+#[derive(Resource, Default)]
+struct Selection(Option<usize>);
+
+/// What the camera orbits around.
+#[derive(Resource, Default, Clone, Copy, PartialEq)]
+enum Focus {
+    #[default]
+    Origin,
+    Ship,
+    Selected,
+}
+
+/// In-progress right-drag spawn: the disk-plane point where the drag started.
+#[derive(Resource, Default)]
+struct SpawnDrag(Option<Vec3>);
+
+/// Which initial condition is active.
 #[derive(Resource)]
 struct Scenario(u8);
 
-/// Set to request a full rebuild of body entities (after a reset, a scenario
-/// switch, or a merge that changed the body count).
+/// Body count for the galaxy scenario (scenario 1), adjustable live with `-`/`=`.
+/// Seeded from `SPACESIM_N` at startup (default 1500). Changing it rebuilds the
+/// galaxy — this is how you dial the sim up toward 1M without restarting.
+#[derive(Resource)]
+struct GalaxyCount(usize);
+
+/// Discrete scale steps the `-`/`=` keys walk through. Chosen to span the
+/// interactive range (a couple thousand) up to the 1M stress test.
+const GALAXY_PRESETS: [usize; 9] = [
+    1_500, 5_000, 25_000, 50_000, 100_000, 250_000, 500_000, 750_000, 1_000_000,
+];
+
+/// Next preset above (or below) `current`. Works even when `current` isn't an
+/// exact preset (e.g. a custom `SPACESIM_N`): jumps to the nearest step in the
+/// requested direction, and stays put at the ends.
+fn step_galaxy_count(current: usize, up: bool) -> usize {
+    if up {
+        GALAXY_PRESETS.iter().copied().find(|&p| p > current)
+    } else {
+        GALAXY_PRESETS.iter().copied().rev().find(|&p| p < current)
+    }
+    .unwrap_or(current)
+}
+
+/// Live conservation tracking: the total energy and momentum of the body
+/// system at the last baseline (scenario load / reset), and the most recent
+/// sampled values, so the HUD can show drift. Merges and spawns intentionally
+/// count as drift — they really do change the system.
+#[derive(Resource, Default)]
+struct Conservation {
+    e0: f64,
+    p0: DVec3,
+    e: f64,
+    p: DVec3,
+}
+
+/// Request a full rebuild of body entities (after reset / scenario switch /
+/// merge / spawn that changed the body list).
 #[derive(Resource, Default)]
 struct NeedsRespawn(bool);
 
 /// Shared meshes and a speed-bucketed material palette, so respawning bodies
-/// (on reset/merge) reuses assets instead of churning thousands of new ones.
+/// reuses assets instead of churning thousands of new ones.
 #[derive(Resource)]
 struct Palette {
     star_mesh: Handle<Mesh>,
     core_mesh: Handle<Mesh>,
     speed_mats: Vec<Handle<StandardMaterial>>,
     core_mat: Handle<StandardMaterial>,
+    /// Unlit, vertex-colored material for the high-N point cloud.
+    point_mat: Handle<StandardMaterial>,
 }
 
-/// Links a rendered entity to its body index in [`Simulation`].
 #[derive(Component)]
 struct BodyEntity(usize);
-
-/// Recent positions for this body's motion trail (newest at the back).
+/// The single point-cloud entity used to render bodies at high N.
+#[derive(Component)]
+struct PointCloudEntity;
 #[derive(Component)]
 struct Trail(VecDeque<Vec3>);
-
-/// Color used for this body's trail (its spawn-time speed color).
 #[derive(Component)]
 struct TrailColor(Color);
-
-/// Marks the HUD text node.
+#[derive(Component)]
+struct ShipEntity;
 #[derive(Component)]
 struct HudText;
 
-/// Orbit-camera state driven by the mouse.
+/// Orbit-camera state driven by the mouse, orbiting around `focus`.
 #[derive(Resource)]
 struct OrbitCamera {
     yaw: f32,
     pitch: f32,
     radius: f32,
+    focus: Vec3,
 }
 
 impl Default for OrbitCamera {
@@ -106,6 +270,7 @@ impl Default for OrbitCamera {
             yaw: 0.6,
             pitch: 0.5,
             radius: 190.0,
+            focus: Vec3::ZERO,
         }
     }
 }
@@ -122,21 +287,36 @@ fn main() {
         .add_plugins(FrameTimeDiagnosticsPlugin::default())
         .insert_resource(ClearColor(Color::srgb(0.005, 0.005, 0.02)))
         .init_resource::<OrbitCamera>()
-        .init_resource::<Controls>()
+        // `SPACESIM_GPU=1` starts in GPU stepping mode (for headless perf runs);
+        // it still falls back to CPU if no adapter is found.
+        .insert_resource(Controls {
+            gpu: std::env::var("SPACESIM_GPU").is_ok(),
+            ..default()
+        })
+        .init_resource::<Selection>()
+        .init_resource::<Focus>()
+        .init_resource::<SpawnDrag>()
         .init_resource::<NeedsRespawn>()
+        .init_resource::<PhysicsPerf>()
         .insert_resource(Scenario(1))
         .add_systems(Startup, setup)
         .add_systems(
             Update,
             (
                 handle_input,
+                control_ship,
                 step_simulation,
                 respawn_bodies,
                 sync_transforms,
-                draw_trails,
-                orbit_camera,
+                update_point_cloud,
+                pick_body,
+                spawn_body,
+                draw_overlays,
+                update_camera,
+                update_conservation,
                 update_hud,
                 maybe_exit,
+                log_perf,
             )
                 .chain(),
         )
@@ -147,10 +327,9 @@ fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    orbit: Res<OrbitCamera>,
     scenario: Res<Scenario>,
+    controls: Res<Controls>,
 ) {
-    // Build the shared palette once.
     let star_mesh = meshes.add(Sphere::new(0.5).mesh().ico(2).unwrap());
     let core_mesh = meshes.add(Sphere::new(3.0).mesh().ico(3).unwrap());
     let speed_mats = (0..SPEED_BUCKETS)
@@ -159,7 +338,6 @@ fn setup(
             let c = speed_color(speed);
             materials.add(StandardMaterial {
                 base_color: c,
-                // Emissive above 1.0 so the HDR camera + bloom makes it glow.
                 emissive: c.to_linear() * 3.0,
                 ..default()
             })
@@ -170,19 +348,74 @@ fn setup(
         emissive: LinearRgba::rgb(6.0, 4.5, 2.0),
         ..default()
     });
+    let point_mat = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        unlit: true,
+        ..default()
+    });
     let palette = Palette {
         star_mesh,
         core_mesh,
         speed_mats,
         core_mat,
+        point_mat,
     };
 
-    let bodies = make_scenario(scenario.0);
-    spawn_bodies(&mut commands, &palette, &bodies);
+    // Galaxy body count: seeded from `SPACESIM_N` (default 1500), then
+    // adjustable live with `-`/`=`.
+    let galaxy_n = std::env::var("SPACESIM_N")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1500);
+    let bodies = make_scenario(scenario.0, galaxy_n);
+    info!(
+        "scenario {} · {} bodies · {} stepping requested",
+        scenario.0,
+        bodies.len(),
+        if controls.gpu { "GPU" } else { "CPU" }
+    );
+    spawn_representation(&mut commands, &mut meshes, &palette, &bodies);
+    let (e0, p0) = baseline(&bodies);
+    commands.insert_resource(Conservation {
+        e0,
+        p0,
+        e: e0,
+        p: p0,
+    });
+    commands.insert_resource(GalaxyCount(galaxy_n));
     commands.insert_resource(Simulation { bodies });
     commands.insert_resource(palette);
+    commands.insert_resource(Ship {
+        body: init_ship(),
+        thrust: DVec3::ZERO,
+    });
 
-    // A dim central light; the emissive materials do most of the work.
+    // GPU stepping context (falls back to CPU if no adapter).
+    let gpu = GpuContext::new();
+    match &gpu {
+        Ok(c) => info!("GPU stepping available: {}", c.adapter_name()),
+        Err(e) => warn!("GPU stepping unavailable ({e}); CPU only"),
+    }
+    commands.insert_resource(GpuStepper {
+        ctx: gpu.ok(),
+        ..default()
+    });
+
+    spawn_starfield(&mut commands, &mut meshes, &mut materials);
+
+    // Ship entity: a bright green sphere.
+    let ship_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.5, 1.0, 0.6),
+        emissive: LinearRgba::rgb(0.6, 4.0, 1.2),
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(meshes.add(Sphere::new(1.4).mesh().ico(2).unwrap())),
+        MeshMaterial3d(ship_mat),
+        Transform::from_translation(dvec_to_vec3(init_ship().pos)),
+        ShipEntity,
+    ));
+
     commands.spawn((
         PointLight {
             intensity: 3_000_000.0,
@@ -193,15 +426,18 @@ fn setup(
         Transform::from_xyz(0.0, 0.0, 0.0),
     ));
 
-    // HDR camera (the `Hdr` marker enables the HDR pipeline) with bloom.
     commands.spawn((
         Camera3d::default(),
         Hdr,
         Bloom::NATURAL,
-        orbit_transform(&orbit),
+        // Extend the far plane so the distant starfield isn't clipped.
+        Projection::from(PerspectiveProjection {
+            far: 8000.0,
+            ..default()
+        }),
+        Transform::default(),
     ));
 
-    // HUD.
     commands.spawn((
         Text::new(""),
         TextFont {
@@ -219,20 +455,82 @@ fn setup(
     ));
 }
 
-/// Spawns one render entity per body, choosing the core mesh/material for heavy
-/// bodies and a speed-bucketed material for disk stars.
-fn spawn_bodies(commands: &mut Commands, palette: &Palette, bodies: &[Body]) {
+/// Scatters a static field of distant emissive "stars" as a backdrop. They
+/// never move or update, and share one mesh + a few materials, so they batch
+/// into almost nothing.
+fn spawn_starfield(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let mesh = meshes.add(Sphere::new(2.0).mesh().ico(1).unwrap());
+    let mats: Vec<Handle<StandardMaterial>> = [
+        (1.0, 1.0, 1.1),
+        (0.7, 0.8, 1.2),
+        (1.2, 1.0, 0.7),
+    ]
+    .iter()
+    .map(|&(r, g, b)| {
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(0.9, 0.9, 1.0),
+            emissive: LinearRgba::rgb(r, g, b),
+            unlit: true,
+            ..default()
+        })
+    })
+    .collect();
+
+    let mut rng = Rng::new(0x00da_7a5e);
+    for _ in 0..1500 {
+        // Uniform direction on the sphere.
+        let z = rng.f64() * 2.0 - 1.0;
+        let a = rng.f64() * std::f64::consts::TAU;
+        let rxy = (1.0 - z * z).sqrt();
+        let dir = Vec3::new((rxy * a.cos()) as f32, z as f32, (rxy * a.sin()) as f32);
+        let dist = 1400.0 + rng.f64() as f32 * 500.0;
+        let mat = mats[(rng.f64() * mats.len() as f64) as usize % mats.len()].clone();
+        commands.spawn((
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(mat),
+            Transform::from_translation(dir * dist).with_scale(Vec3::splat(0.6 + rng.f64() as f32)),
+        ));
+    }
+}
+
+/// Spawns the render representation for the bodies: individual spheres at low
+/// N, or a single point-cloud entity above `POINT_CLOUD_N`. The caller must
+/// have despawned any previous representation first.
+fn spawn_representation(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    palette: &Palette,
+    bodies: &[Body],
+) {
+    if bodies.len() > POINT_CLOUD_N {
+        let mesh = meshes.add(new_point_mesh(bodies));
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(palette.point_mat.clone()),
+            Transform::default(),
+            PointCloudEntity,
+        ));
+        return;
+    }
     for (i, b) in bodies.iter().enumerate() {
         let color = speed_color(b.vel.length());
-        let (mesh, mat) = if b.mass >= CORE_MASS_THRESHOLD {
-            (palette.core_mesh.clone(), palette.core_mat.clone())
+        let (mesh, mat, scale) = if b.mass >= CORE_MASS_THRESHOLD {
+            (palette.core_mesh.clone(), palette.core_mat.clone(), 1.0)
         } else {
-            (palette.star_mesh.clone(), palette.speed_mats[speed_bucket(b.vel.length())].clone())
+            (
+                palette.star_mesh.clone(),
+                palette.speed_mats[speed_bucket(b.vel.length())].clone(),
+                body_scale(b.mass),
+            )
         };
         commands.spawn((
             Mesh3d(mesh),
             MeshMaterial3d(mat),
-            Transform::from_translation(dvec_to_vec3(b.pos)),
+            Transform::from_translation(dvec_to_vec3(b.pos)).with_scale(Vec3::splat(scale)),
             BodyEntity(i),
             Trail(VecDeque::with_capacity(TRAIL_LEN)),
             TrailColor(color),
@@ -240,66 +538,345 @@ fn spawn_bodies(commands: &mut Commands, palette: &Palette, bodies: &[Body]) {
     }
 }
 
-/// Keyboard: pause, reset, toggle merge/trails, switch scenarios.
+/// Builds a `PointList` mesh with one vertex per body, colored by speed. Only
+/// positions are rewritten each frame (see `update_point_cloud`); colors are
+/// set once here, matching the sphere path.
+fn new_point_mesh(bodies: &[Body]) -> Mesh {
+    let positions: Vec<[f32; 3]> = bodies.iter().map(|b| dvec_to_vec3(b.pos).to_array()).collect();
+    let colors: Vec<[f32; 4]> = bodies
+        .iter()
+        .map(|b| {
+            let c = speed_color(b.vel.length()).to_linear();
+            [c.red, c.green, c.blue, 1.0]
+        })
+        .collect();
+    let mut mesh = Mesh::new(PrimitiveTopology::PointList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh
+}
+
+/// Rewrites the point cloud's vertex positions from the simulation each frame.
+fn update_point_cloud(
+    sim: Res<Simulation>,
+    q: Query<&Mesh3d, With<PointCloudEntity>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let Ok(handle) = q.single() else {
+        return;
+    };
+    let Some(mut mesh) = meshes.get_mut(&handle.0) else {
+        return;
+    };
+    if let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    {
+        positions
+            .par_iter_mut()
+            .zip(sim.bodies.par_iter())
+            .for_each(|(p, b)| *p = dvec_to_vec3(b.pos).to_array());
+    }
+}
+
+/// Keyboard: pause/time, toggles, reset, scenarios, camera focus.
 fn handle_input(
     keys: Res<ButtonInput<KeyCode>>,
     mut controls: ResMut<Controls>,
     mut sim: ResMut<Simulation>,
+    mut ship: ResMut<Ship>,
     mut scenario: ResMut<Scenario>,
+    mut focus: ResMut<Focus>,
+    mut selection: ResMut<Selection>,
     mut needs: ResMut<NeedsRespawn>,
+    mut cons: ResMut<Conservation>,
+    mut stepper: ResMut<GpuStepper>,
+    mut galaxy: ResMut<GalaxyCount>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
         controls.paused = !controls.paused;
+        info!("{}", if controls.paused { "paused" } else { "running" });
+    }
+    if keys.just_pressed(KeyCode::KeyG) && stepper.ctx.is_some() {
+        controls.gpu = !controls.gpu;
+        stepper.acc.clear();
+        stepper.tree = None;
+        info!(
+            "stepping → {}",
+            if controls.gpu { "GPU Barnes-Hut" } else { "CPU block" }
+        );
+    }
+    if keys.just_pressed(KeyCode::Period) {
+        controls.single_step = true;
+    }
+    if keys.just_pressed(KeyCode::BracketLeft) {
+        controls.steps_per_frame = controls.steps_per_frame.saturating_sub(1).max(1);
+        info!("steps/frame → {}", controls.steps_per_frame);
+    }
+    if keys.just_pressed(KeyCode::BracketRight) {
+        controls.steps_per_frame = (controls.steps_per_frame + 1).min(MAX_STEPS_PER_FRAME);
+        info!("steps/frame → {}", controls.steps_per_frame);
     }
     if keys.just_pressed(KeyCode::KeyM) {
         controls.merging = !controls.merging;
+        info!("merging → {}", if controls.merging { "on" } else { "off" });
     }
     if keys.just_pressed(KeyCode::KeyT) {
         controls.trails = !controls.trails;
+        info!("trails → {}", if controls.trails { "on" } else { "off" });
     }
-    if keys.just_pressed(KeyCode::KeyR) {
-        sim.bodies = make_scenario(scenario.0);
-        needs.0 = true;
+    if keys.just_pressed(KeyCode::KeyF) {
+        *focus = match *focus {
+            Focus::Origin => Focus::Ship,
+            Focus::Ship => Focus::Selected,
+            Focus::Selected => Focus::Origin,
+        };
     }
-    if keys.just_pressed(KeyCode::Digit1) && scenario.0 != 1 {
-        scenario.0 = 1;
-        sim.bodies = make_scenario(1);
-        needs.0 = true;
-    }
-    if keys.just_pressed(KeyCode::Digit2) && scenario.0 != 2 {
-        scenario.0 = 2;
-        sim.bodies = make_scenario(2);
-        needs.0 = true;
-    }
-}
+    let reset = keys.just_pressed(KeyCode::KeyR);
+    let switch = [
+        (KeyCode::Digit1, 1u8),
+        (KeyCode::Digit2, 2),
+        (KeyCode::Digit3, 3),
+        (KeyCode::Digit4, 4),
+    ]
+    .iter()
+    .find(|(k, _)| keys.just_pressed(*k))
+    .map(|(_, id)| *id);
 
-/// Advances the simulation one step per frame (unless paused), optionally
-/// merging colliding bodies.
-fn step_simulation(
-    mut sim: ResMut<Simulation>,
-    controls: Res<Controls>,
-    mut needs: ResMut<NeedsRespawn>,
-) {
-    if controls.paused {
-        return;
-    }
-    step_block(&mut sim.bodies, DT, 4, 0.2, THETA, SOFTENING, G);
-    if controls.merging {
-        let removed = merge_within(&mut sim.bodies, MERGE_DISTANCE);
-        if removed > 0 {
-            // Body count (and thus index mapping) changed — rebuild entities.
-            needs.0 = true;
+    // `-` / `=` (and numpad -/+) step the galaxy body count through the scale
+    // presets. This forces the galaxy scenario, since that's the only one whose
+    // size is parameterized.
+    let down = keys.just_pressed(KeyCode::Minus) || keys.just_pressed(KeyCode::NumpadSubtract);
+    let up = keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::NumpadAdd);
+    let mut resized = false;
+    if down || up {
+        let next = step_galaxy_count(galaxy.0, up);
+        if next != galaxy.0 {
+            galaxy.0 = next;
+            resized = true;
         }
     }
+
+    if let Some(id) = switch {
+        scenario.0 = id;
+    }
+    if resized {
+        scenario.0 = 1;
+    }
+    if reset || switch.is_some() || resized {
+        sim.bodies = make_scenario(scenario.0, galaxy.0);
+        ship.body = init_ship();
+        ship.thrust = DVec3::ZERO;
+        selection.0 = None;
+        needs.0 = true;
+        stepper.acc.clear();
+        stepper.tree = None;
+        // New baseline for the conservation readout (skips O(n²) energy at
+        // large N so reset stays instant).
+        let (e0, p0) = baseline(&sim.bodies);
+        *cons = Conservation {
+            e0,
+            p0,
+            e: e0,
+            p: p0,
+        };
+        let how = if resized {
+            "resized"
+        } else if reset {
+            "reset"
+        } else {
+            "loaded"
+        };
+        info!("{how} scenario {} · {} bodies", scenario.0, sim.bodies.len());
+    }
 }
 
-/// Rebuilds all body entities when [`NeedsRespawn`] is set.
+/// Samples total energy and momentum periodically (it's O(n^2), so not every
+/// frame) for the conservation HUD.
+fn update_conservation(sim: Res<Simulation>, mut cons: ResMut<Conservation>, mut frame: Local<u32>) {
+    *frame = frame.wrapping_add(1);
+    // Energy is O(n^2); skip it above a threshold so the readout never becomes
+    // the bottleneck (momentum is O(n) and stays cheap).
+    if !(*frame).is_multiple_of(15) || sim.bodies.len() > CONSERVATION_MAX_N {
+        return;
+    }
+    let (e, p) = energy_momentum(&sim.bodies);
+    cons.e = e;
+    cons.p = p;
+}
+
+/// Reads WASD and turns it into a camera-relative thrust vector in the disk
+/// plane, stored for `step_simulation` to apply.
+fn control_ship(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut ship: ResMut<Ship>,
+    cam: Query<&Transform, With<Camera3d>>,
+) {
+    let Ok(cam_tf) = cam.single() else {
+        return;
+    };
+    // Camera forward / right, flattened into the xz (disk) plane.
+    let flat = |v: Vec3| {
+        let f = Vec3::new(v.x, 0.0, v.z);
+        if f.length_squared() > 1e-6 {
+            f.normalize()
+        } else {
+            Vec3::ZERO
+        }
+    };
+    let fwd = flat(*cam_tf.forward());
+    let right = flat(*cam_tf.right());
+    let mut dir = Vec3::ZERO;
+    if keys.pressed(KeyCode::KeyW) {
+        dir += fwd;
+    }
+    if keys.pressed(KeyCode::KeyS) {
+        dir -= fwd;
+    }
+    if keys.pressed(KeyCode::KeyD) {
+        dir += right;
+    }
+    if keys.pressed(KeyCode::KeyA) {
+        dir -= right;
+    }
+    ship.thrust = if dir.length_squared() > 1e-6 {
+        let d = dir.normalize();
+        DVec3::new(d.x as f64, 0.0, d.z as f64) * SHIP_THRUST
+    } else {
+        DVec3::ZERO
+    };
+}
+
+/// Advances the simulation (unless paused), applies ship thrust + gravity, and
+/// optionally merges colliding bodies. CPU mode runs the block-timestep
+/// integrator; GPU mode runs a symplectic leapfrog with GPU Barnes-Hut forces
+/// (`gpu_step`). Both conserve energy comparably; forces match closely (the GPU
+/// tree is monopole, the CPU tree adds quadrupoles), so the modes look alike.
+fn step_simulation(
+    mut sim: ResMut<Simulation>,
+    mut ship: ResMut<Ship>,
+    mut controls: ResMut<Controls>,
+    mut needs: ResMut<NeedsRespawn>,
+    mut stepper: ResMut<GpuStepper>,
+    mut perf: ResMut<PhysicsPerf>,
+) {
+    let n = if controls.paused {
+        u32::from(controls.single_step)
+    } else {
+        controls.steps_per_frame
+    };
+    controls.single_step = false;
+    let use_gpu = controls.gpu && stepper.ctx.is_some();
+
+    let t0 = std::time::Instant::now();
+    for _ in 0..n {
+        if use_gpu {
+            gpu_step(&mut sim.bodies, &mut stepper);
+        } else {
+            step_block(&mut sim.bodies, DT, 4, 0.2, THETA, SOFTENING, G);
+        }
+        if controls.merging {
+            let removed = merge_within(&mut sim.bodies, MERGE_DISTANCE);
+            if removed > 0 {
+                needs.0 = true;
+                stepper.acc.clear();
+                stepper.tree = None;
+                info!("merged {removed} bodies → {} remain", sim.bodies.len());
+            }
+        }
+        // Integrate the ship (semi-implicit Euler) with gravity + player
+        // thrust. The gravity query needs a CPU tree; above SHIP_GRAVITY_MAX_N
+        // that per-step O(n) build would dominate, so the ship coasts on thrust
+        // alone there (it's a probe, not a science object).
+        let thrust = ship.thrust;
+        let mut b = ship.body;
+        let grav = if sim.bodies.len() <= SHIP_GRAVITY_MAX_N {
+            Octree::build(&sim.bodies, THETA, SOFTENING, G).acceleration_at(b.pos, None)
+        } else {
+            DVec3::ZERO
+        };
+        b.vel += (grav + thrust) * DT;
+        b.pos += b.vel * DT;
+        ship.body = b;
+    }
+    if n > 0 {
+        perf.step_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    }
+}
+
+/// One velocity-Verlet (KDK leapfrog) step using GPU **Barnes-Hut** forces
+/// (O(n log n) — the direct-sum path is O(n²) and dies well before 1M).
+///
+/// Leapfrog is symplectic, so with correct forces it conserves energy on this
+/// softened galaxy just as well as the CPU's block-timestep integrator
+/// (measured dE/E ~1e-4 over thousands of steps) — no adaptive sub-stepping
+/// needed. It does just two GPU force evals per step, versus block stepping's
+/// ~16 sequential GPU round-trips, so GPU mode stays fast and smooth even at
+/// small N where dispatch latency, not compute, dominates.
+///
+/// The Barnes-Hut tree is *reused across frames* (temporal reuse): the CPU
+/// build is the dominant cost at large N, so we rebuild it only every
+/// `GPU_TREE_REBUILD_INTERVAL` frames (or when the body count changes) and
+/// traverse the slightly-stale tree with current positions in between —
+/// visually indistinguishable, and it amortizes the build. At interactive N the
+/// interval is 1 (rebuilt every frame; see `gpu_rebuild_interval`).
+fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
+    // Rebuild the tree if stale, missing, or built for a different body count.
+    // Both the reuse interval and the opening angle scale with N: at interactive
+    // sizes the GPU path matches the CPU (fine theta, rebuilt every frame);
+    // past GPU_ACCURATE_MAX_N it coarsens/reuses for speed.
+    let stale = stepper.frames_since_build >= gpu_rebuild_interval(bodies.len());
+    let mismatch = stepper
+        .tree
+        .as_ref()
+        .is_none_or(|t| t.body_count() != bodies.len());
+    if stale || mismatch {
+        stepper.tree = Some(
+            stepper
+                .ctx
+                .as_ref()
+                .expect("gpu_step without a context")
+                .build_bh_tree(bodies, gpu_theta(bodies.len()), SOFTENING, G),
+        );
+        stepper.frames_since_build = 0;
+        stepper.acc.clear();
+    }
+    stepper.frames_since_build += 1;
+
+    let force = |stepper: &GpuStepper, bodies: &[Body]| {
+        stepper
+            .ctx
+            .as_ref()
+            .unwrap()
+            .accelerations_cached(stepper.tree.as_ref().unwrap(), bodies)
+    };
+
+    if stepper.acc.len() != bodies.len() {
+        stepper.acc = force(stepper, bodies);
+    }
+    // Kick (half), using the force from the end of the previous step.
+    half_kick(bodies, &stepper.acc);
+    // Drift (parallel over 1M bodies).
+    bodies.par_iter_mut().for_each(|b| b.pos += b.vel * DT);
+    // New forces (against the reused tree), then the closing half-kick.
+    stepper.acc = force(stepper, bodies);
+    half_kick(bodies, &stepper.acc);
+}
+
+/// Parallel half-kick: `v += a * dt/2` for every body.
+fn half_kick(bodies: &mut [Body], acc: &[DVec3]) {
+    bodies
+        .par_iter_mut()
+        .zip(acc.par_iter())
+        .for_each(|(b, a)| b.vel += *a * (0.5 * DT));
+}
+
 fn respawn_bodies(
     mut commands: Commands,
     mut needs: ResMut<NeedsRespawn>,
     sim: Res<Simulation>,
     palette: Res<Palette>,
-    existing: Query<Entity, With<BodyEntity>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    existing: Query<Entity, Or<(With<BodyEntity>, With<PointCloudEntity>)>>,
 ) {
     if !needs.0 {
         return;
@@ -307,23 +884,25 @@ fn respawn_bodies(
     for e in &existing {
         commands.entity(e).despawn();
     }
-    spawn_bodies(&mut commands, &palette, &sim.bodies);
+    spawn_representation(&mut commands, &mut meshes, &palette, &sim.bodies);
     needs.0 = false;
 }
 
-/// Copies simulation positions into entity transforms and updates trail history.
+/// Copies simulation + ship positions into transforms and updates trails.
 fn sync_transforms(
     sim: Res<Simulation>,
+    ship: Res<Ship>,
     controls: Res<Controls>,
-    mut q: Query<(&BodyEntity, &mut Transform, &mut Trail)>,
+    mut bodies: Query<(&BodyEntity, &mut Transform, &mut Trail), Without<ShipEntity>>,
+    mut ship_q: Query<&mut Transform, With<ShipEntity>>,
 ) {
-    for (be, mut tf, mut trail) in &mut q {
+    for (be, mut tf, mut trail) in &mut bodies {
         let Some(b) = sim.bodies.get(be.0) else {
             continue;
         };
         let p = dvec_to_vec3(b.pos);
         tf.translation = p;
-        if controls.trails {
+        if controls.trails && sim.bodies.len() <= TRAIL_MAX_N {
             trail.0.push_back(p);
             while trail.0.len() > TRAIL_LEN {
                 trail.0.pop_front();
@@ -332,35 +911,125 @@ fn sync_transforms(
             trail.0.clear();
         }
     }
+    if let Ok(mut tf) = ship_q.single_mut() {
+        tf.translation = dvec_to_vec3(ship.body.pos);
+    }
 }
 
-/// Draws each body's trail as a fading gizmo linestrip.
-fn draw_trails(controls: Res<Controls>, q: Query<(&Trail, &TrailColor)>, mut gizmos: Gizmos) {
-    if !controls.trails {
+/// Left-click picks the body closest to the cursor ray.
+fn pick_body(
+    buttons: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cam: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    sim: Res<Simulation>,
+    mut selection: ResMut<Selection>,
+) {
+    if !buttons.just_pressed(MouseButton::Left) {
         return;
     }
-    for (trail, color) in &q {
-        if trail.0.len() < 2 {
+    let Some(ray) = cursor_ray(&windows, &cam) else {
+        return;
+    };
+    let dir = ray.direction.as_vec3();
+
+    let mut best: Option<(usize, f32)> = None;
+    for (i, b) in sim.bodies.iter().enumerate() {
+        let p = dvec_to_vec3(b.pos);
+        let v = p - ray.origin;
+        let t = v.dot(dir);
+        if t <= 0.0 {
             continue;
         }
-        // Fade from transparent (oldest) to the body color (newest).
-        let n = trail.0.len();
-        let base = color.0.to_linear();
-        gizmos.linestrip_gradient(trail.0.iter().enumerate().map(|(i, &p)| {
-            let a = (i as f32 / (n - 1) as f32) * 0.6;
-            (p, base.with_alpha(a))
-        }));
+        let perp = (v - dir * t).length();
+        // Accept within a distance-scaled tube (~a few world units, growing
+        // with range so distant bodies are still clickable).
+        if perp < 2.0 + 0.02 * t && best.is_none_or(|(_, bt)| t < bt) {
+            best = Some((i, t));
+        }
+    }
+    selection.0 = best.map(|(i, _)| i);
+}
+
+/// Right-drag on the disk plane spawns a body; the drag vector sets velocity.
+fn spawn_body(
+    buttons: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cam: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    mut drag: ResMut<SpawnDrag>,
+    mut sim: ResMut<Simulation>,
+    mut needs: ResMut<NeedsRespawn>,
+) {
+    let plane_point = cursor_ray(&windows, &cam).and_then(plane_hit);
+    if buttons.just_pressed(MouseButton::Right) {
+        drag.0 = plane_point;
+    }
+    if buttons.just_released(MouseButton::Right) {
+        if let (Some(start), Some(end)) = (drag.0, plane_point) {
+            let vel = (end - start) * SPAWN_VEL_SCALE as f32;
+            sim.bodies.push(Body::new(
+                DVec3::new(start.x as f64, 0.0, start.z as f64),
+                DVec3::new(vel.x as f64, 0.0, vel.z as f64),
+                SPAWN_MASS,
+            ));
+            needs.0 = true;
+        }
+        drag.0 = None;
     }
 }
 
-/// Mouse-driven orbit camera: left-drag rotates, scroll zooms.
-fn orbit_camera(
+/// Draws selection highlight, spawn-aim line, and trails.
+fn draw_overlays(
+    controls: Res<Controls>,
+    selection: Res<Selection>,
+    drag: Res<SpawnDrag>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cam: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    sim: Res<Simulation>,
+    trails: Query<(&Trail, &TrailColor)>,
+    mut gizmos: Gizmos,
+) {
+    if controls.trails && sim.bodies.len() <= TRAIL_MAX_N {
+        for (trail, color) in &trails {
+            if trail.0.len() < 2 {
+                continue;
+            }
+            let n = trail.0.len();
+            let base = color.0.to_linear();
+            gizmos.linestrip_gradient(trail.0.iter().enumerate().map(|(i, &p)| {
+                (p, base.with_alpha((i as f32 / (n - 1) as f32) * 0.6))
+            }));
+        }
+    }
+
+    if let Some(i) = selection.0 {
+        if let Some(b) = sim.bodies.get(i) {
+            gizmos.sphere(
+                Isometry3d::from_translation(dvec_to_vec3(b.pos)),
+                2.5,
+                Color::srgb(1.0, 1.0, 0.3),
+            );
+        }
+    }
+
+    if let (Some(start), Some(end)) = (drag.0, cursor_ray(&windows, &cam).and_then(plane_hit)) {
+        gizmos.line(start, end, Color::srgb(0.4, 1.0, 0.5));
+        gizmos.sphere(Isometry3d::from_translation(start), 1.5, Color::srgb(0.4, 1.0, 0.5));
+    }
+}
+
+/// Moves the orbit focus toward the active target and updates the camera.
+fn update_camera(
     mut orbit: ResMut<OrbitCamera>,
+    focus: Res<Focus>,
+    ship: Res<Ship>,
+    selection: Res<Selection>,
+    sim: Res<Simulation>,
     buttons: Res<ButtonInput<MouseButton>>,
     mouse_motion: Res<AccumulatedMouseMotion>,
     mouse_scroll: Res<AccumulatedMouseScroll>,
     mut cam: Query<&mut Transform, With<Camera3d>>,
 ) {
+    // Right-drag is spawn, so only orbit on left-drag.
     if buttons.pressed(MouseButton::Left) {
         let d = mouse_motion.delta;
         orbit.yaw -= d.x * 0.005;
@@ -368,25 +1037,69 @@ fn orbit_camera(
     }
     let scroll = mouse_scroll.delta.y;
     if scroll != 0.0 {
-        orbit.radius = (orbit.radius * (1.0 - scroll * 0.1)).clamp(20.0, 800.0);
+        orbit.radius = (orbit.radius * (1.0 - scroll * 0.1)).clamp(8.0, 800.0);
     }
+
+    let target = match *focus {
+        Focus::Origin => Vec3::ZERO,
+        Focus::Ship => dvec_to_vec3(ship.body.pos),
+        Focus::Selected => selection
+            .0
+            .and_then(|i| sim.bodies.get(i))
+            .map(|b| dvec_to_vec3(b.pos))
+            .unwrap_or(orbit.focus),
+    };
+    orbit.focus = orbit.focus.lerp(target, 0.15);
+
     if let Ok(mut tf) = cam.single_mut() {
-        *tf = orbit_transform(&orbit);
+        let (sy, cy) = orbit.yaw.sin_cos();
+        let (sp, cp) = orbit.pitch.sin_cos();
+        let offset = Vec3::new(orbit.radius * cp * sy, orbit.radius * sp, orbit.radius * cp * cy);
+        *tf = Transform::from_translation(orbit.focus + offset).looking_at(orbit.focus, Vec3::Y);
     }
 }
 
-/// Updates the HUD text with FPS, body count, and control hints.
 fn update_hud(
     diagnostics: Res<DiagnosticsStore>,
     sim: Res<Simulation>,
+    ship: Res<Ship>,
     controls: Res<Controls>,
     scenario: Res<Scenario>,
+    focus: Res<Focus>,
+    selection: Res<Selection>,
+    cons: Res<Conservation>,
+    galaxy: Res<GalaxyCount>,
     mut q: Query<&mut Text, With<HudText>>,
 ) {
     let fps = diagnostics
         .get(&FrameTimeDiagnosticsPlugin::FPS)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
+    let p_drift = (cons.p - cons.p0).length();
+    let energy_str = if sim.bodies.len() > CONSERVATION_MAX_N {
+        "energy drift n/a (N large)".to_string()
+    } else {
+        let e_drift = if cons.e0.abs() > 1e-9 {
+            (cons.e - cons.e0) / cons.e0.abs() * 100.0
+        } else {
+            0.0
+        };
+        format!("energy drift {e_drift:+.2}%")
+    };
+    let focus_name = match *focus {
+        Focus::Origin => "origin",
+        Focus::Ship => "ship",
+        Focus::Selected => "selected",
+    };
+    let sel = match selection.0.and_then(|i| sim.bodies.get(i).map(|b| (i, b))) {
+        Some((i, b)) => format!(
+            "selected #{i}: mass {:.1}  speed {:.1}  r {:.0}",
+            b.mass,
+            b.vel.length(),
+            b.pos.length()
+        ),
+        None => "selected: none".to_string(),
+    };
     let mut flags = String::new();
     if controls.paused {
         flags.push_str("PAUSED  ");
@@ -395,28 +1108,33 @@ fn update_hud(
         flags.push_str("MERGE  ");
     }
     if controls.trails {
-        flags.push_str("TRAILS");
+        flags.push_str("TRAILS  ");
     }
+    flags.push_str(if controls.gpu { "GPU  " } else { "CPU  " });
+    flags.push_str(if sim.bodies.len() > POINT_CLOUD_N {
+        "points  "
+    } else {
+        "spheres  "
+    });
+    flags.push_str(&format!("x{}", controls.steps_per_frame));
+
     if let Ok(mut text) = q.single_mut() {
         text.0 = format!(
-            "FPS {fps:.0}   bodies {}   scenario {}\n{flags}\n\
-             [drag] orbit  [scroll] zoom  [Space] pause  [R] reset\n\
-             [M] merge  [T] trails  [1] galaxy  [2] collision",
+            "FPS {fps:.0}   bodies {}   scenario {}   focus {focus_name}\n\
+             ship speed {:.1}   {flags}\n\
+             galaxy size {}   {energy_str}   |momentum| drift {p_drift:.2}\n{sel}\n\
+             [drag] orbit  [scroll] zoom  [click] select  [R-drag] spawn\n\
+             [WASD] fly  [Space] pause  [.] step  [ [ / ] ] speed  [F] focus\n\
+             [M] merge  [T] trails  [G] gpu/cpu  [R] reset  [-/=] galaxy size\n\
+             [1] galaxy [2] collide [3] solar [4] 3-body",
             sim.bodies.len(),
             scenario.0,
+            ship.body.vel.length(),
+            fmt_count(galaxy.0),
         );
     }
 }
 
-fn orbit_transform(orbit: &OrbitCamera) -> Transform {
-    let (sy, cy) = orbit.yaw.sin_cos();
-    let (sp, cp) = orbit.pitch.sin_cos();
-    let pos = Vec3::new(orbit.radius * cp * sy, orbit.radius * sp, orbit.radius * cp * cy);
-    Transform::from_translation(pos).looking_at(Vec3::ZERO, Vec3::Y)
-}
-
-/// Headless smoke-test hook: if `SPACESIM_MAX_FRAMES` is set, exit cleanly
-/// after that many frames.
 fn maybe_exit(mut frames: Local<u32>, mut exits: MessageWriter<AppExit>) {
     *frames += 1;
     if let Ok(max) = std::env::var("SPACESIM_MAX_FRAMES") {
@@ -428,16 +1146,83 @@ fn maybe_exit(mut frames: Local<u32>, mut exits: MessageWriter<AppExit>) {
     }
 }
 
+/// Periodic status line: FPS, frame time, body count, stepping mode, and speed.
+/// Prints every ~3 s by default; `SPACESIM_LOG_PERF=1` bumps it to every 60
+/// frames for finer perf measurement.
+fn log_perf(
+    diagnostics: Res<DiagnosticsStore>,
+    sim: Res<Simulation>,
+    controls: Res<Controls>,
+    perf: Res<PhysicsPerf>,
+    mut frames: Local<u32>,
+) {
+    *frames += 1;
+    let interval = if std::env::var("SPACESIM_LOG_PERF").is_ok() { 60 } else { 180 };
+    if !(*frames).is_multiple_of(interval) {
+        return;
+    }
+    let fps = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FPS)
+        .and_then(|d| d.smoothed())
+        .unwrap_or(0.0);
+    let frame_ms = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+        .and_then(|d| d.smoothed())
+        .unwrap_or(0.0);
+    // Split the frame into physics (step_simulation) vs the rest (render/ECS).
+    let rest_ms = (frame_ms - perf.step_ms).max(0.0);
+    info!(
+        "{fps:.0} fps · {frame_ms:.1} ms/frame (physics {:.1} · rest {:.1}) · {} bodies · {} · x{} steps{}",
+        perf.step_ms,
+        rest_ms,
+        sim.bodies.len(),
+        if controls.gpu { "GPU" } else { "CPU" },
+        controls.steps_per_frame,
+        if controls.paused { " · paused" } else { "" },
+    );
+}
+
+// --- Cursor / ray helpers ---------------------------------------------------
+
+fn cursor_ray(
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    cam: &Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+) -> Option<Ray3d> {
+    let window = windows.single().ok()?;
+    let cursor = window.cursor_position()?;
+    let (camera, cam_tf) = cam.single().ok()?;
+    camera.viewport_to_world(cam_tf, cursor).ok()
+}
+
+/// Intersects a ray with the y = 0 (disk) plane.
+fn plane_hit(ray: Ray3d) -> Option<Vec3> {
+    let dir = ray.direction.as_vec3();
+    if dir.y.abs() < 1e-6 {
+        return None;
+    }
+    let t = -ray.origin.y / dir.y;
+    (t > 0.0).then(|| ray.origin + dir * t)
+}
+
 // --- Initial conditions -----------------------------------------------------
 
-fn make_scenario(id: u8) -> Vec<Body> {
+fn init_ship() -> Body {
+    // A wide circular orbit around a 20k central mass, so it drifts sensibly
+    // before the player takes over with WASD.
+    let r = 90.0;
+    let v = (G * 20_000.0 / r).sqrt();
+    Body::new(DVec3::new(r, 0.0, 0.0), DVec3::new(0.0, 0.0, v), 1.0)
+}
+
+fn make_scenario(id: u8, galaxy_n: usize) -> Vec<Body> {
     match id {
         2 => make_collision(),
-        _ => make_galaxy(),
+        3 => make_solar(),
+        4 => make_three_body(),
+        _ => make_galaxy(galaxy_n),
     }
 }
 
-/// Parameters for one galaxy: a heavy central mass plus a disk of orbiters.
 struct GalaxySpec {
     center: DVec3,
     bulk: DVec3,
@@ -447,8 +1232,7 @@ struct GalaxySpec {
     outer: f64,
 }
 
-/// A single galaxy centered at the origin, at rest.
-fn make_galaxy() -> Vec<Body> {
+fn make_galaxy(n: usize) -> Vec<Body> {
     let mut rng = Rng::new(0x5eed_1234);
     let mut bodies = Vec::new();
     add_galaxy(
@@ -457,7 +1241,7 @@ fn make_galaxy() -> Vec<Body> {
         GalaxySpec {
             center: DVec3::ZERO,
             bulk: DVec3::ZERO,
-            n: 1500,
+            n,
             central_mass: 20_000.0,
             inner: 6.0,
             outer: 60.0,
@@ -466,40 +1250,76 @@ fn make_galaxy() -> Vec<Body> {
     bodies
 }
 
-/// Two galaxies on a bound collision course, with a small impact parameter so
-/// they swing past and tangle rather than colliding dead-on.
 fn make_collision() -> Vec<Body> {
     let mut rng = Rng::new(0xc011_1de5);
     let mut bodies = Vec::new();
-    add_galaxy(
-        &mut bodies,
-        &mut rng,
-        GalaxySpec {
-            center: DVec3::new(-55.0, 0.0, 6.0),
-            bulk: DVec3::new(7.0, 0.0, 0.0),
-            n: 800,
-            central_mass: 12_000.0,
-            inner: 5.0,
-            outer: 38.0,
-        },
-    );
-    add_galaxy(
-        &mut bodies,
-        &mut rng,
-        GalaxySpec {
-            center: DVec3::new(55.0, 0.0, -6.0),
-            bulk: DVec3::new(-7.0, 0.0, 0.0),
-            n: 800,
-            central_mass: 12_000.0,
-            inner: 5.0,
-            outer: 38.0,
-        },
-    );
+    for (cx, cz, vx) in [(-55.0, 6.0, 7.0), (55.0, -6.0, -7.0)] {
+        add_galaxy(
+            &mut bodies,
+            &mut rng,
+            GalaxySpec {
+                center: DVec3::new(cx, 0.0, cz),
+                bulk: DVec3::new(vx, 0.0, 0.0),
+                n: 800,
+                central_mass: 12_000.0,
+                inner: 5.0,
+                outer: 38.0,
+            },
+        );
+    }
     bodies
 }
 
-/// Appends a heavy central mass plus a thin disk of near-circular orbiters,
-/// all offset to `spec.center` and given the bulk velocity `spec.bulk`.
+/// A clean solar system: one star and a handful of planets on circular orbits.
+fn make_solar() -> Vec<Body> {
+    let star = 40_000.0;
+    let mut bodies = vec![Body::new(DVec3::ZERO, DVec3::ZERO, star)];
+    let mut rng = Rng::new(0x501a_5001);
+    for k in 0..7 {
+        let r = 14.0 + k as f64 * 12.0;
+        let angle = rng.f64() * std::f64::consts::TAU;
+        let (sa, ca) = angle.sin_cos();
+        let v = (G * star / r).sqrt();
+        bodies.push(Body::new(
+            DVec3::new(r * ca, 0.0, r * sa),
+            DVec3::new(-sa * v, 0.0, ca * v),
+            20.0 + rng.f64() * 60.0,
+        ));
+    }
+    bodies
+}
+
+/// Three heavy bodies in a triangle with a light tracer cloud — chaotic.
+fn make_three_body() -> Vec<Body> {
+    let m = 6_000.0;
+    let r = 26.0;
+    let mut bodies = Vec::new();
+    let mut rng = Rng::new(0x3b0d_1e50);
+    for k in 0..3 {
+        let a = k as f64 * std::f64::consts::TAU / 3.0;
+        let (sa, ca) = a.sin_cos();
+        // Small tangential kick so it starts rotating, then goes chaotic.
+        let v = 0.35 * (G * m / r).sqrt();
+        bodies.push(Body::new(
+            DVec3::new(r * ca, 0.0, r * sa),
+            DVec3::new(-sa * v, 0.0, ca * v),
+            m,
+        ));
+    }
+    for _ in 0..300 {
+        let rr = 40.0 + rng.f64() * 40.0;
+        let a = rng.f64() * std::f64::consts::TAU;
+        let (sa, ca) = a.sin_cos();
+        let v = (G * 3.0 * m / rr).sqrt() * (0.8 + 0.2 * rng.f64());
+        bodies.push(Body::new(
+            DVec3::new(rr * ca, (rng.f64() - 0.5) * 6.0, rr * sa),
+            DVec3::new(-sa * v, 0.0, ca * v),
+            0.3,
+        ));
+    }
+    bodies
+}
+
 fn add_galaxy(bodies: &mut Vec<Body>, rng: &mut Rng, spec: GalaxySpec) {
     bodies.push(Body::new(spec.center, spec.bulk, spec.central_mass));
     for _ in 1..spec.n {
@@ -508,12 +1328,9 @@ fn add_galaxy(bodies: &mut Vec<Body>, rng: &mut Rng, spec: GalaxySpec) {
         let (sa, ca) = angle.sin_cos();
         let z = (rng.f64() - 0.5) * 2.0;
         let pos = spec.center + DVec3::new(r * ca, z, r * sa);
-
         let v_circ = (G * spec.central_mass / r).sqrt() * (0.9 + 0.1 * rng.f64());
         let vel = spec.bulk + DVec3::new(-sa * v_circ, 0.0, ca * v_circ);
-
-        let mass = 0.2 + rng.f64() * 0.8;
-        bodies.push(Body::new(pos, vel, mass));
+        bodies.push(Body::new(pos, vel, 0.2 + rng.f64() * 0.8));
     }
 }
 
@@ -523,12 +1340,52 @@ fn dvec_to_vec3(p: DVec3) -> Vec3 {
     Vec3::new(p.x as f32, p.y as f32, p.z as f32)
 }
 
+/// Compact body-count label for the HUD: `1.5k`, `100k`, `1.0M`.
+fn fmt_count(n: usize) -> String {
+    match n {
+        0..=9_999 => format!("{:.1}k", n as f64 / 1_000.0),
+        10_000..=999_999 => format!("{}k", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
+/// Visual radius multiplier from mass (roughly volume ∝ mass), clamped so the
+/// tiny disk motes stay visible and the big spawned bodies don't dominate.
+fn body_scale(mass: f64) -> f32 {
+    ((mass.max(0.2)).cbrt() as f32 * 0.9).clamp(0.5, 6.0)
+}
+
+/// Total energy and momentum of the body system, for the conservation HUD.
+fn energy_momentum(bodies: &[Body]) -> (f64, DVec3) {
+    let e = total_energy(bodies, SOFTENING, G);
+    let p = momentum(bodies);
+    (e, p)
+}
+
+/// Total momentum — O(n), always cheap.
+fn momentum(bodies: &[Body]) -> DVec3 {
+    bodies
+        .iter()
+        .map(|b| b.vel * b.mass)
+        .fold(DVec3::ZERO, |a, x| a + x)
+}
+
+/// Conservation baseline. Crucially skips the O(n²) `total_energy` above
+/// `CONSERVATION_MAX_N` — otherwise loading a large scenario would hang for
+/// minutes computing energy for a readout that isn't even shown at that N.
+fn baseline(bodies: &[Body]) -> (f64, DVec3) {
+    if bodies.len() > CONSERVATION_MAX_N {
+        (0.0, momentum(bodies))
+    } else {
+        energy_momentum(bodies)
+    }
+}
+
 fn speed_bucket(speed: f64) -> usize {
     let t = (speed / SPEED_COLOR_MAX).clamp(0.0, 1.0);
     ((t * (SPEED_BUCKETS - 1) as f64).round() as usize).min(SPEED_BUCKETS - 1)
 }
 
-/// Blue (slow) → cyan → white/warm (fast), a rough velocity-field view.
 fn speed_color(speed: f64) -> Color {
     let t = (speed / SPEED_COLOR_MAX).clamp(0.0, 1.0) as f32;
     Color::srgb(0.3 + 0.7 * t, 0.5 + 0.4 * t, 1.0 - 0.4 * t)
@@ -541,7 +1398,6 @@ impl Rng {
     fn new(seed: u64) -> Self {
         Rng(seed | 1)
     }
-    /// Uniform f64 in [0, 1).
     fn f64(&mut self) -> f64 {
         let mut x = self.0;
         x ^= x << 13;
@@ -549,5 +1405,52 @@ impl Rng {
         x ^= x << 17;
         self.0 = x;
         (x >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every scenario should build a non-empty body list and integrate for a
+    /// while without any position or velocity going non-finite (a NaN would
+    /// silently corrupt the render and any downstream use).
+    #[test]
+    fn all_scenarios_step_without_nan() {
+        for id in 1..=4u8 {
+            let mut bodies = make_scenario(id, 1500);
+            assert!(!bodies.is_empty(), "scenario {id} is empty");
+            for _ in 0..100 {
+                step_block(&mut bodies, DT, 4, 0.2, THETA, SOFTENING, G);
+            }
+            for b in &bodies {
+                assert!(
+                    b.pos.is_finite() && b.vel.is_finite(),
+                    "scenario {id} produced a non-finite body"
+                );
+            }
+        }
+    }
+
+    /// The ship starts as a valid, moving body, and the drag→velocity mapping
+    /// is finite.
+    #[test]
+    fn ship_starts_orbiting() {
+        let s = init_ship();
+        assert!(s.pos.is_finite() && s.vel.is_finite());
+        assert!(s.vel.length() > 0.0, "ship should start with orbital motion");
+    }
+
+    #[test]
+    fn body_scale_is_clamped_and_monotonic() {
+        assert!((0.5..=6.0).contains(&body_scale(0.01)));
+        assert!((0.5..=6.0).contains(&body_scale(1e9)));
+        assert!(body_scale(100.0) > body_scale(1.0));
+    }
+
+    #[test]
+    fn conservation_baseline_is_finite() {
+        let (e, p) = energy_momentum(&make_scenario(1, 1500));
+        assert!(e.is_finite() && p.is_finite());
     }
 }
