@@ -319,9 +319,22 @@ fn morton_order(bodies: &[Body], center: DVec3, half_width: f64) -> Vec<usize> {
     if bodies.len() < 2 {
         return (0..bodies.len()).collect();
     }
-    // Compute each body's Morton code ONCE, then sort (code, index) pairs.
-    // (`sort_by_key` would recompute the code on every comparison — O(n log n)
-    // code evaluations, which dominated the build at large N.)
+    morton_sorted(bodies, center, half_width)
+        .into_iter()
+        .map(|(_, i)| i as usize)
+        .collect()
+}
+
+/// Sorted `(morton_code, body_index)` pairs — the shared core of
+/// [`morton_order`]. Exposed so the GPU tree build can keep the codes (which it
+/// needs to partition cells) instead of recomputing them: recomputing meant a
+/// second pass of `morton_code(bodies[i].pos)` in *sorted* order — a random
+/// gather over `bodies` that was cache-bound and, at 1M, the single biggest
+/// chunk of the build (~55 ms). The codes fall out of the sort for free.
+fn morton_sorted(bodies: &[Body], center: DVec3, half_width: f64) -> Vec<(u64, u32)> {
+    // Compute each body's Morton code ONCE (in body order — sequential, cache
+    // friendly), then sort (code, index) pairs. (`sort_by_key` would recompute
+    // the code on every comparison — O(n log n) code evaluations.)
     let mut keyed: Vec<(u64, u32)> = bodies
         .iter()
         .enumerate()
@@ -334,7 +347,7 @@ fn morton_order(bodies: &[Body], center: DVec3, half_width: f64) -> Vec<usize> {
     }
     #[cfg(not(feature = "parallel"))]
     keyed.sort_unstable();
-    keyed.into_iter().map(|(_, i)| i as usize).collect()
+    keyed
 }
 
 /// Spreads a 21-bit integer so its bits occupy every third position, ready to
@@ -623,13 +636,12 @@ pub(crate) fn build_gpu_tree(
     bucket_size: usize,
 ) -> (Vec<crate::gpu::GpuNode>, Vec<usize>) {
     let (center, half_width) = bounding_cube(bodies);
-    let order = morton_order(bodies, center, half_width);
-    // Codes aligned with `order`, so the build partitions by the exact bits the
-    // sort used (see `morton_code`).
-    let codes: Vec<u64> = order
-        .iter()
-        .map(|&i| morton_code(bodies[i].pos, center, half_width))
-        .collect();
+    // Sort once; keep both the order and the codes. Recomputing the codes here
+    // (in sorted order) was a cache-bound random gather over `bodies` — at 1M
+    // the single biggest chunk of the build (~55 ms). Now they come free.
+    let keyed = morton_sorted(bodies, center, half_width);
+    let order: Vec<usize> = keyed.iter().map(|&(_, i)| i as usize).collect();
+    let codes: Vec<u64> = keyed.iter().map(|&(c, _)| c).collect();
     let mut out = Vec::new();
     if !order.is_empty() {
         build_gpu_node(
