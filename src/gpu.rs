@@ -186,6 +186,22 @@ pub struct GpuContext {
     bh_pipeline: wgpu::ComputePipeline,
     bh_layout: wgpu::BindGroupLayout,
     adapter_name: String,
+    /// Per-frame scratch reused across `accelerations_cached` calls so the hot
+    /// path doesn't allocate three GPU buffers (positions/acc/readback) and a
+    /// CPU staging vec every frame — at 1M that was ~48 MB of buffer churn per
+    /// frame. Reallocated only when the body count changes.
+    bh_scratch: std::sync::Mutex<BhScratch>,
+}
+
+/// Reusable buffers for the Barnes-Hut traversal, sized to the current body
+/// count. See [`GpuContext::bh_scratch`].
+#[derive(Default)]
+struct BhScratch {
+    n: usize,
+    positions: Vec<[f32; 4]>,
+    pos_buf: Option<wgpu::Buffer>,
+    acc_buf: Option<wgpu::Buffer>,
+    readback: Option<wgpu::Buffer>,
 }
 
 impl GpuContext {
@@ -285,6 +301,7 @@ impl GpuContext {
             bh_pipeline,
             bh_layout,
             adapter_name,
+            bh_scratch: std::sync::Mutex::new(BhScratch::default()),
         })
     }
 
@@ -448,36 +465,46 @@ impl GpuContext {
         if n == 0 || n != tree.n {
             return vec![DVec3::ZERO; n];
         }
+        // Reuse per-frame buffers/staging from the scratch pool; only (re)allocate
+        // when the body count changes. This keeps the hot path allocation-free.
+        let out_size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
+        let mut scratch = self.bh_scratch.lock().unwrap();
+        if scratch.n != n {
+            scratch.positions = vec![[0.0f32; 4]; n];
+            scratch.pos_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bh-positions"),
+                size: out_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            scratch.acc_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bh-acc"),
+                size: out_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            scratch.readback = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bh-readback"),
+                size: out_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+            scratch.n = n;
+        }
+
         // Query in Morton order so neighboring GPU threads (same warp) traverse
         // spatially-overlapping parts of the tree — far less warp divergence and
         // far better memory coalescing than querying in arbitrary body order.
         // (x, y, z, mass) in Morton order — bucket leaves direct-sum from this.
-        let positions: Vec<[f32; 4]> = tree
-            .order
-            .iter()
-            .map(|&i| {
-                let b = bodies[i];
-                [b.pos.x as f32, b.pos.y as f32, b.pos.z as f32, b.mass as f32]
-            })
-            .collect();
-        let pos_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bh-positions"),
-            contents: bytemuck::cast_slice(&positions),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let out_size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
-        let acc_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bh-acc"),
-            size: out_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bh-readback"),
-            size: out_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        for (slot, &i) in scratch.positions.iter_mut().zip(tree.order.iter()) {
+            let b = bodies[i];
+            *slot = [b.pos.x as f32, b.pos.y as f32, b.pos.z as f32, b.mass as f32];
+        }
+        let pos_buf = scratch.pos_buf.as_ref().unwrap();
+        let acc_buf = scratch.acc_buf.as_ref().unwrap();
+        let readback = scratch.readback.as_ref().unwrap();
+        self.queue
+            .write_buffer(pos_buf, 0, bytemuck::cast_slice(&scratch.positions));
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -514,7 +541,7 @@ impl GpuContext {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&acc_buf, 0, &readback, 0, out_size);
+        encoder.copy_buffer_to_buffer(acc_buf, 0, readback, 0, out_size);
         self.queue.submit(Some(encoder.finish()));
 
         let slice = readback.slice(..);
