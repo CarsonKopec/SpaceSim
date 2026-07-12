@@ -1,0 +1,37 @@
+(
+    g: 1.0,
+    parts: [
+        Body(
+            pos: (0.0, 0.0, 0.0),
+            vel: (0.0, 0.0, 0.0),
+            mass: 120000.0,
+        ),
+        Disk(
+            center: (0.0, 0.0, 0.0),
+            bulk: (0.0, 0.0, 0.0),
+            normal: (0.2, 1.0, 0.0),
+            central_mass: 120000.0,
+            inner: 16.0,
+            outer: 34.0,
+            count: 4000,
+            mass: 0.05,
+            seed: 7,
+        ),
+        Ring(
+            center: (0.0, 0.0, 0.0),
+            center_mass: 120000.0,
+            radius: 55.0,
+            count: 1,
+            mass: 40.0,
+            normal: (0.2, 1.0, 0.0),
+        ),
+        Ring(
+            center: (0.0, 0.0, 0.0),
+            center_mass: 120000.0,
+            radius: 80.0,
+            count: 1,
+            mass: 25.0,
+            normal: (0.0, 1.0, 0.3),
+        ),
+    ],
+)

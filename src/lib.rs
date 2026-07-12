@@ -5,6 +5,8 @@ mod collision;
 mod gpu;
 mod integrator;
 mod octree;
+#[cfg(feature = "scene")]
+pub mod scene;
 
 pub use block::{step_block, step_block_with, BlockStats, MAX_RUNGS};
 pub use body::Body;

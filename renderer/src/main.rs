@@ -17,9 +17,11 @@
 // types; both are idiomatic here, not smells.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
+use barnes_hut_core::scene::Scene;
 use barnes_hut_core::{
     merge_within, step_block, total_energy, Body, DVec3, GpuBhTree, GpuContext, GpuResident, Octree,
 };
+use std::path::PathBuf;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Hdr;
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
@@ -189,9 +191,70 @@ enum Focus {
 #[derive(Resource, Default)]
 struct SpawnDrag(Option<Vec3>);
 
-/// Which initial condition is active.
+/// Which initial condition is active. `0` means a loaded scene file (see
+/// [`SceneLibrary`]); 1–4 are the built-in scenarios.
 #[derive(Resource)]
 struct Scenario(u8);
+
+/// Loadable `.ron` scene files (see `barnes_hut_core::scene`). Discovered at
+/// startup from `./scenes` and the `SPACESIM_SCENES` dir; **L** cycles through
+/// them. This is the "load a design" path — drop a `.ron` in the folder and it
+/// shows up, no recompile.
+#[derive(Resource, Default)]
+struct SceneLibrary {
+    paths: Vec<PathBuf>,
+    /// Index of the currently loaded scene, if a scene (not a built-in) is live.
+    current: Option<usize>,
+    /// Display name of the loaded scene, for the HUD.
+    name: String,
+}
+
+impl SceneLibrary {
+    /// Load the next scene file (wrapping), returning its bodies and name.
+    fn load_next(&mut self) -> Option<(Vec<Body>, String)> {
+        if self.paths.is_empty() {
+            return None;
+        }
+        let next = self.current.map_or(0, |i| (i + 1) % self.paths.len());
+        let path = &self.paths[next];
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "scene".to_string());
+        match Scene::load(path) {
+            Ok(scene) => {
+                self.current = Some(next);
+                self.name = name.clone();
+                Some((scene.build(), name))
+            }
+            Err(e) => {
+                warn!("scene '{}' failed to load: {e}", path.display());
+                None
+            }
+        }
+    }
+}
+
+/// Scan `./scenes` and `$SPACESIM_SCENES` for `.ron` files, sorted by name.
+fn discover_scenes() -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("scenes")];
+    if let Ok(extra) = std::env::var("SPACESIM_SCENES") {
+        dirs.push(PathBuf::from(extra));
+    }
+    let mut paths = Vec::new();
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "ron") {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
 
 /// Body count for the galaxy scenario (scenario 1), adjustable live with `-`/`=`.
 /// Seeded from `SPACESIM_N` at startup (default 1500). Changing it rebuilds the
@@ -303,6 +366,10 @@ fn main() {
         .init_resource::<SpawnDrag>()
         .init_resource::<NeedsRespawn>()
         .init_resource::<PhysicsPerf>()
+        .insert_resource(SceneLibrary {
+            paths: discover_scenes(),
+            ..default()
+        })
         .insert_resource(Scenario(1))
         .add_systems(Startup, setup)
         .add_systems(
@@ -332,7 +399,8 @@ fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    scenario: Res<Scenario>,
+    mut scenario: ResMut<Scenario>,
+    mut scenes: ResMut<SceneLibrary>,
     controls: Res<Controls>,
 ) {
     let star_mesh = meshes.add(Sphere::new(0.5).mesh().ico(2).unwrap());
@@ -372,13 +440,34 @@ fn setup(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1500);
-    let bodies = make_scenario(scenario.0, galaxy_n);
-    info!(
-        "scenario {} · {} bodies · {} stepping requested",
-        scenario.0,
-        bodies.len(),
-        if controls.gpu { "GPU" } else { "CPU" }
-    );
+    // `SPACESIM_SCENE=<name>` boots directly into a loaded scene (match by file
+    // stem, e.g. "atom"); otherwise the built-in galaxy scenario.
+    let bodies = match std::env::var("SPACESIM_SCENE").ok().and_then(|want| {
+        let idx = scenes
+            .paths
+            .iter()
+            .position(|p| p.file_stem().is_some_and(|s| s == want.as_str()))?;
+        let scene = Scene::load(&scenes.paths[idx]).ok()?;
+        Some((idx, want, scene.build()))
+    }) {
+        Some((idx, name, b)) => {
+            scenario.0 = 0;
+            scenes.current = Some(idx);
+            scenes.name = name.clone();
+            info!("loaded scene '{name}' · {} bodies", b.len());
+            b
+        }
+        None => {
+            let b = make_scenario(scenario.0, galaxy_n);
+            info!(
+                "scenario {} · {} bodies · {} stepping requested",
+                scenario.0,
+                b.len(),
+                if controls.gpu { "GPU" } else { "CPU" }
+            );
+            b
+        }
+    };
     spawn_representation(&mut commands, &mut meshes, &palette, &bodies);
     let (e0, p0) = baseline(&bodies);
     commands.insert_resource(Conservation {
@@ -596,6 +685,7 @@ fn handle_input(
     mut cons: ResMut<Conservation>,
     mut stepper: ResMut<GpuStepper>,
     mut galaxy: ResMut<GalaxyCount>,
+    mut scenes: ResMut<SceneLibrary>,
 ) {
     if keys.just_pressed(KeyCode::Space) {
         controls.paused = !controls.paused;
@@ -662,14 +752,41 @@ fn handle_input(
         }
     }
 
+    // L: load the next scene file (an atom, a ringed planet, …). Scenario 0 is
+    // the "a scene is loaded" marker.
+    let mut scene_loaded = false;
+    if keys.just_pressed(KeyCode::KeyL) {
+        if let Some((bodies, name)) = scenes.load_next() {
+            sim.bodies = bodies;
+            scenario.0 = 0;
+            scene_loaded = true;
+            info!("loaded scene '{name}' · {} bodies", sim.bodies.len());
+        } else if scenes.paths.is_empty() {
+            info!("no scenes found (drop .ron files in ./scenes)");
+        }
+    }
+
     if let Some(id) = switch {
         scenario.0 = id;
+        scenes.current = None;
     }
     if resized {
         scenario.0 = 1;
+        scenes.current = None;
     }
-    if reset || switch.is_some() || resized {
+
+    // R reloads the current scene if one is live, else rebuilds the built-in.
+    let reload_scene = reset && scenes.current.is_some();
+    let rebuild_builtin = switch.is_some() || resized || (reset && !reload_scene);
+    if rebuild_builtin {
         sim.bodies = make_scenario(scenario.0, galaxy.0);
+    } else if reload_scene {
+        if let Some(scene) = scenes.current.and_then(|i| Scene::load(&scenes.paths[i]).ok()) {
+            sim.bodies = scene.build();
+        }
+    }
+
+    if rebuild_builtin || reload_scene || scene_loaded {
         ship.body = init_ship();
         ship.thrust = DVec3::ZERO;
         selection.0 = None;
@@ -686,14 +803,10 @@ fn handle_input(
             e: e0,
             p: p0,
         };
-        let how = if resized {
-            "resized"
-        } else if reset {
-            "reset"
-        } else {
-            "loaded"
-        };
-        info!("{how} scenario {} · {} bodies", scenario.0, sim.bodies.len());
+        if rebuild_builtin {
+            let how = if resized { "resized" } else { "reset" };
+            info!("{how} scenario {} · {} bodies", scenario.0, sim.bodies.len());
+        }
     }
 }
 
@@ -1158,6 +1271,7 @@ fn update_hud(
     selection: Res<Selection>,
     cons: Res<Conservation>,
     galaxy: Res<GalaxyCount>,
+    scenes: Res<SceneLibrary>,
     mut q: Query<&mut Text, With<HudText>>,
 ) {
     let fps = diagnostics
@@ -1207,17 +1321,21 @@ fn update_hud(
     });
     flags.push_str(&format!("x{}", controls.steps_per_frame));
 
+    let scene_name = if scenario.0 == 0 {
+        format!("scene '{}'", scenes.name)
+    } else {
+        format!("scenario {}", scenario.0)
+    };
     if let Ok(mut text) = q.single_mut() {
         text.0 = format!(
-            "FPS {fps:.0}   bodies {}   scenario {}   focus {focus_name}\n\
+            "FPS {fps:.0}   bodies {}   {scene_name}   focus {focus_name}\n\
              ship speed {:.1}   {flags}\n\
              galaxy size {}   {energy_str}   |momentum| drift {p_drift:.2}\n{sel}\n\
              [drag] orbit  [scroll] zoom  [click] select  [R-drag] spawn\n\
              [WASD] fly  [Space] pause  [.] step  [ [ / ] ] speed  [F] focus\n\
              [M] merge  [T] trails  [G] gpu/cpu  [R] reset  [-/=] galaxy size\n\
-             [1] galaxy [2] collide [3] solar [4] 3-body",
+             [1] galaxy [2] collide [3] solar [4] 3-body  [L] load scene",
             sim.bodies.len(),
-            scenario.0,
             ship.body.vel.length(),
             fmt_count(galaxy.0),
         );

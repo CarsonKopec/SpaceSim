@@ -13,6 +13,10 @@ rayon = { version = "1", optional = true }
 wgpu = { version = "22", optional = true }
 pollster = { version = "0.3", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
+# Declarative scene format (compose + load/save initial conditions), behind the
+# `scene` feature.
+serde = { version = "1", features = ["derive"], optional = true }
+ron = { version = "0.8", optional = true }
 
 [features]
 # On by default because parallel force evaluation is the single biggest win
@@ -24,6 +28,8 @@ parallel = ["dep:rayon"]
 # GPU direct-summation via a wgpu compute shader. Off by default; pulls in the
 # wgpu stack only when explicitly enabled.
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# Declarative, loadable scene descriptions (`scene` module). Pulls in serde+ron.
+scene = ["dep:serde", "dep:ron"]
 
 [dev-dependencies]
 rand = "0.8"

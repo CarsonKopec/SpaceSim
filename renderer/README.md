@@ -39,11 +39,50 @@ Simulation
 - **M** toggle merging (bodies coalesce, conserving mass & momentum via
   `merge_within`) · **T** toggle trails · **R** reset
 - **1** galaxy · **2** two-galaxy collision · **3** solar system · **4** three-body
+- **L** load the next **scene** file (an atom, a ringed planet, …) — see below
 
 The HUD (top-left) shows FPS, body count, scenario, camera focus, ship speed,
 toggle states, the selected body's stats, and **live energy / momentum drift**
 (the conservation readout — energy drifts a little under block timestepping and
 jumps when bodies merge; momentum stays put).
+
+## Scenes (loadable designs)
+
+Beyond the four built-in scenarios, you can load **scene files** — declarative
+`.ron` descriptions of initial conditions (`barnes_hut_core::scene`). Press **L**
+in-app to cycle through every `.ron` in `./scenes` (and `$SPACESIM_SCENES`), or
+boot straight into one with `SPACESIM_SCENE=atom`. Built-ins live in
+[`scenes/`](../scenes): `atom`, `saturn`, `binary`, `solar`.
+
+A scene is a list of composable **parts**, each of which expands into bodies:
+
+- **`Body`** — a single body (position, velocity, mass).
+- **`Ring`** — bodies evenly spaced on one circular orbit in a plane (planetary
+  rings, a coplanar solar system).
+- **`Shell`** — bodies at a fixed radius on circular orbits in *random* planes —
+  a spherical shell (electron shells for an "atom").
+- **`Disk`** — a rotating galactic disk between two radii.
+- **`Cloud`** — a diffuse ball of bodies with small random velocities.
+
+Orbit speeds are circular around a `center_mass` you supply, so parts compose:
+an atom is a heavy `Body` nucleus plus a few `Shell`s. The format is plain and
+hand-editable — here's `scenes/atom.ron`, trimmed:
+
+```ron
+(
+    g: 1.0,
+    parts: [
+        Body(pos: (0,0,0), vel: (0,0,0), mass: 200000.0),
+        Shell(center: (0,0,0), center_mass: 200000.0, radius: 22.0, count: 2,  mass: 1.0, jitter: 0.05, seed: 11),
+        Shell(center: (0,0,0), center_mass: 200000.0, radius: 40.0, count: 8,  mass: 1.0, jitter: 0.05, seed: 22),
+        Shell(center: (0,0,0), center_mass: 200000.0, radius: 62.0, count: 18, mass: 1.0, jitter: 0.05, seed: 33),
+    ],
+)
+```
+
+Drop a new `.ron` in `scenes/` and it shows up under **L** — no recompile. You
+can also build scenes in Rust (`Scene::new().with(Part::…)`) and `save()` them;
+`cargo run --example gen_scenes --features scene` regenerates the built-ins.
 
 ## Scaling
 
@@ -104,6 +143,8 @@ finely than the slow outer bodies.
 
 - `SPACESIM_N=<n>` — starting galaxy body count (scenario 1). You can also change
   it live in-app with `-` / `=` (steps through presets 1.5k → 1M).
+- `SPACESIM_SCENE=<name>` — boot into a loaded scene (by file stem, e.g. `atom`).
+- `SPACESIM_SCENES=<dir>` — an extra directory to scan for `.ron` scene files.
 - `SPACESIM_GPU=1` — start in GPU stepping mode (falls back to CPU if no adapter).
 - `SPACESIM_LOG_PERF=1` — bump the periodic status line (fps · ms/frame · bodies ·
   mode · steps) from every ~3 s to every 60 frames. The status line and event logs

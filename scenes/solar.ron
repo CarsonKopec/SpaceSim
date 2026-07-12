@@ -1,0 +1,58 @@
+(
+    g: 1.0,
+    parts: [
+        Body(
+            pos: (0.0, 0.0, 0.0),
+            vel: (0.0, 0.0, 0.0),
+            mass: 80000.0,
+        ),
+        Ring(
+            center: (0.0, 0.0, 0.0),
+            center_mass: 80000.0,
+            radius: 16.0,
+            count: 1,
+            mass: 20.0,
+            normal: (0.0, 1.0, 0.0),
+        ),
+        Ring(
+            center: (0.0, 0.0, 0.0),
+            center_mass: 80000.0,
+            radius: 28.0,
+            count: 1,
+            mass: 40.0,
+            normal: (0.0, 1.0, 0.0),
+        ),
+        Ring(
+            center: (0.0, 0.0, 0.0),
+            center_mass: 80000.0,
+            radius: 44.0,
+            count: 1,
+            mass: 60.0,
+            normal: (0.0, 1.0, 0.0),
+        ),
+        Ring(
+            center: (0.0, 0.0, 0.0),
+            center_mass: 80000.0,
+            radius: 66.0,
+            count: 1,
+            mass: 80.0,
+            normal: (0.0, 1.0, 0.0),
+        ),
+        Ring(
+            center: (0.0, 0.0, 0.0),
+            center_mass: 80000.0,
+            radius: 95.0,
+            count: 1,
+            mass: 100.0,
+            normal: (0.0, 1.0, 0.0),
+        ),
+        Ring(
+            center: (0.0, 0.0, 0.0),
+            center_mass: 80000.0,
+            radius: 130.0,
+            count: 1,
+            mass: 120.0,
+            normal: (0.0, 1.0, 0.0),
+        ),
+    ],
+)

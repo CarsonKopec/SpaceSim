@@ -7,7 +7,7 @@ edition = "2021"
 # `gpu` pulls in the core's wgpu direct-summation path, used to step the sim on
 # the GPU at large N. (It's a separate wgpu instance from Bevy's — fine for a
 # sandbox binary.)
-barnes-hut-core = { path = "..", features = ["gpu"] }
+barnes-hut-core = { path = "..", features = ["gpu", "scene"] }
 bevy = "0.19.0"
 # Parallelize the per-frame O(n) body loops (kick/drift/point-cloud update).
 rayon = "1"
