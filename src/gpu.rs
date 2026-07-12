@@ -133,15 +133,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ni = stack[sp];
         let mass = nodes[ni].mass;
         if (mass == 0.0) { continue; }
-        if (nodes[ni].is_leaf == 1u) {
-            // Leaves are ALWAYS direct-summed, never monopole-approximated.
-            // This is what makes self-interaction safe: the querying body lives
-            // in exactly one leaf, and there its self term has rr == 0 (so it
-            // contributes nothing). If a leaf could instead be treated as a far
-            // point mass, a body could feel a node that *contains itself* — for
-            // the massive central body that is a catastrophic spurious self-force
-            // that launches the whole system. Direct-summing every leaf costs a
-            // few extra ops for far buckets but keeps forces correct.
+        let r = vec3<f32>(nodes[ni].com_x, nodes[ni].com_y, nodes[ni].com_z) - pos;
+        let d2 = dot(r, r);
+        let s = nodes[ni].half_width * 2.0;
+        // Far enough to approximate as one point mass? The theta test implies
+        // the body is well outside the node (d > ~3.3*half_width for theta=0.6),
+        // and the Morton-consistent tree build guarantees a body only ever sits
+        // inside its own cell's ancestors — so a "far" node provably does not
+        // contain the querying body, and monopole-approximating it (even a leaf)
+        // can't produce a self-force. (The old build could mis-place a body onto
+        // a cell-center plane into a cell that didn't contain it, so a far leaf
+        // holding the massive core gave a catastrophic self-force; the build fix
+        // is what makes this safe. See gpu_bh_massive_central_body_has_no_self_force.)
+        if (s * s < params.theta2 * d2) {
+            let dist2 = d2 + params.soft2;
+            let inv = inverseSqrt(dist2);
+            a = a + r * (params.g * mass * inv * inv * inv);
+        } else if (nodes[ni].is_leaf == 1u) {
+            // Near leaf: direct-sum its bodies (the querying body's own leaf lands
+            // here — its self term has rr == 0, contributing nothing).
             let start = nodes[ni].body_start;
             let end = start + nodes[ni].body_count;
             for (var b: u32 = start; b < end; b = b + 1u) {
@@ -151,16 +161,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let inv = inverseSqrt(dist2);
                 a = a + rr * (params.g * bp.w * inv * inv * inv);
             }
-            continue;
-        }
-        let r = vec3<f32>(nodes[ni].com_x, nodes[ni].com_y, nodes[ni].com_z) - pos;
-        let d2 = dot(r, r);
-        let s = nodes[ni].half_width * 2.0;
-        if (s * s < params.theta2 * d2) {
-            // Far enough: treat the (internal) node as one point mass.
-            let dist2 = d2 + params.soft2;
-            let inv = inverseSqrt(dist2);
-            a = a + r * (params.g * mass * inv * inv * inv);
         } else {
             for (var c: u32 = 0u; c < 8u; c = c + 1u) {
                 let child = nodes[ni].children[c];

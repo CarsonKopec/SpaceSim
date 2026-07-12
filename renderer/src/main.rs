@@ -62,11 +62,15 @@ fn gpu_theta(n: usize) -> f64 {
     }
 }
 
-/// How many frames the GPU tree is reused: rebuild every frame at interactive
-/// sizes (the build is cheap, so no staleness), amortize only past
-/// `GPU_ACCURATE_MAX_N`.
+/// How many frames the GPU tree is reused before rebuilding. Rebuild every
+/// frame only while bodies are drawn as individual spheres (`<= POINT_CLOUD_N`),
+/// where a stale tree could show on fast inner bodies — and the build is cheap
+/// there anyway. In the point-cloud regime the per-frame *build* (CPU
+/// construction + a multi-MB node-buffer upload) is the dominant cost, far more
+/// than the traverse, so reuse the tree for several frames; at that density the
+/// staleness is invisible.
 fn gpu_rebuild_interval(n: usize) -> u32 {
-    if n <= GPU_ACCURATE_MAX_N {
+    if n <= POINT_CLOUD_N {
         1
     } else {
         GPU_TREE_REBUILD_INTERVAL
@@ -153,6 +157,14 @@ struct GpuStepper {
     acc: Vec<DVec3>,
     tree: Option<GpuBhTree>,
     frames_since_build: u32,
+}
+
+/// Wall-clock time the last physics step took (the `step_simulation` system),
+/// so the perf log can separate physics cost from the rest of the frame
+/// (rendering, ECS, etc.). Milliseconds.
+#[derive(Resource, Default)]
+struct PhysicsPerf {
+    step_ms: f64,
 }
 
 /// Currently selected body index (from left-click picking), if any.
@@ -285,6 +297,7 @@ fn main() {
         .init_resource::<Focus>()
         .init_resource::<SpawnDrag>()
         .init_resource::<NeedsRespawn>()
+        .init_resource::<PhysicsPerf>()
         .insert_resource(Scenario(1))
         .add_systems(Startup, setup)
         .add_systems(
@@ -744,6 +757,7 @@ fn step_simulation(
     mut controls: ResMut<Controls>,
     mut needs: ResMut<NeedsRespawn>,
     mut stepper: ResMut<GpuStepper>,
+    mut perf: ResMut<PhysicsPerf>,
 ) {
     let n = if controls.paused {
         u32::from(controls.single_step)
@@ -753,6 +767,7 @@ fn step_simulation(
     controls.single_step = false;
     let use_gpu = controls.gpu && stepper.ctx.is_some();
 
+    let t0 = std::time::Instant::now();
     for _ in 0..n {
         if use_gpu {
             gpu_step(&mut sim.bodies, &mut stepper);
@@ -782,6 +797,9 @@ fn step_simulation(
         b.vel += (grav + thrust) * DT;
         b.pos += b.vel * DT;
         ship.body = b;
+    }
+    if n > 0 {
+        perf.step_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
 }
 
@@ -1135,6 +1153,7 @@ fn log_perf(
     diagnostics: Res<DiagnosticsStore>,
     sim: Res<Simulation>,
     controls: Res<Controls>,
+    perf: Res<PhysicsPerf>,
     mut frames: Local<u32>,
 ) {
     *frames += 1;
@@ -1150,8 +1169,12 @@ fn log_perf(
         .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
+    // Split the frame into physics (step_simulation) vs the rest (render/ECS).
+    let rest_ms = (frame_ms - perf.step_ms).max(0.0);
     info!(
-        "{fps:.0} fps · {frame_ms:.1} ms/frame · {} bodies · {} · x{} steps{}",
+        "{fps:.0} fps · {frame_ms:.1} ms/frame (physics {:.1} · rest {:.1}) · {} bodies · {} · x{} steps{}",
+        perf.step_ms,
+        rest_ms,
         sim.bodies.len(),
         if controls.gpu { "GPU" } else { "CPU" },
         controls.steps_per_frame,
