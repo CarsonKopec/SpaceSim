@@ -92,6 +92,15 @@ struct BhParams {
     g: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct IParams {
+    n: u32,
+    hdt: f32,
+    dt_drift: f32,
+    _pad: f32,
+}
+
 /// Stackless (explicit per-thread stack) Barnes-Hut traversal. Each invocation
 /// walks the flattened tree for one body, accepting a node as a single point
 /// mass when it is a leaf or far enough (`(s/d)^2 < theta^2`), else pushing its
@@ -175,6 +184,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Leapfrog integrator step, run entirely on the GPU so positions and
+/// velocities can stay resident in VRAM (no per-frame upload of positions or
+/// readback of accelerations). One dispatch does a half-kick `v += a*hdt`
+/// followed by a drift `p += v*dt_drift`; a KDK step is two calls — first with
+/// `dt_drift = dt` (kick+drift), then with `dt_drift = 0` (closing kick). The
+/// mass rides in `pos.w` and is preserved. Runs in f32 (portable GPU compute),
+/// which is fine for visualization at this scale.
+const INTEGRATE_SHADER: &str = r#"
+struct IParams { n: u32, hdt: f32, dt_drift: f32, _pad: f32 };
+@group(0) @binding(0) var<storage, read_write> pos: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> vel: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> acc: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform> params: IParams;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.n) { return; }
+    let v = vel[i].xyz + acc[i].xyz * params.hdt;
+    vel[i] = vec4<f32>(v, 0.0);
+    let p = pos[i];
+    pos[i] = vec4<f32>(p.xyz + v * params.dt_drift, p.w);
+}
+"#;
+
 /// A reusable GPU context (adapter + device + queue + compiled pipelines).
 /// Construction negotiates an adapter and compiles the shaders, so build one
 /// and reuse it across many calls.
@@ -185,6 +219,9 @@ pub struct GpuContext {
     layout: wgpu::BindGroupLayout,
     bh_pipeline: wgpu::ComputePipeline,
     bh_layout: wgpu::BindGroupLayout,
+    /// Leapfrog integrator pipeline + layout for the GPU-resident stepping path.
+    integrate_pipeline: wgpu::ComputePipeline,
+    integrate_layout: wgpu::BindGroupLayout,
     adapter_name: String,
     /// Per-frame scratch reused across `accelerations_cached` calls so the hot
     /// path doesn't allocate three GPU buffers (positions/acc/readback) and a
@@ -293,6 +330,35 @@ impl GpuContext {
             cache: None,
         });
 
+        // Integrator pipeline: pos + vel (read/write), acc (read), params (uniform).
+        let integrate_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("integrate"),
+            source: wgpu::ShaderSource::Wgsl(INTEGRATE_SHADER.into()),
+        });
+        let integrate_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("integrate-layout"),
+            entries: &[
+                storage_entry(0, false),
+                storage_entry(1, false),
+                storage_entry(2, true),
+                uniform_entry(3),
+            ],
+        });
+        let integrate_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[&integrate_layout],
+                push_constant_ranges: &[],
+            });
+        let integrate_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("integrate"),
+            layout: Some(&integrate_pipeline_layout),
+            module: &integrate_module,
+            entry_point: "main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Ok(Self {
             device,
             queue,
@@ -300,6 +366,8 @@ impl GpuContext {
             layout,
             bh_pipeline,
             bh_layout,
+            integrate_pipeline,
+            integrate_layout,
             adapter_name,
             bh_scratch: std::sync::Mutex::new(BhScratch::default()),
         })
@@ -623,6 +691,267 @@ impl GpuBhTree {
     /// should rebuild when the body count changes.
     pub fn body_count(&self) -> usize {
         self.n
+    }
+}
+
+/// GPU-resident leapfrog state: positions, velocities, and accelerations kept
+/// in VRAM (in the current tree's Morton order) so stepping needs **no**
+/// per-frame position upload or acceleration readback — only a position
+/// readback for rendering. Created by [`GpuContext::resident_new`], advanced by
+/// [`GpuContext::resident_step`], and re-synced to a rebuilt tree's Morton order
+/// by [`GpuContext::resident_resync`].
+///
+/// Integration runs in f32 (portable GPU compute has no reliable f64). That's a
+/// step down from the CPU path's f64 leapfrog, but on this softened galaxy it
+/// still conserves energy well (see `examples/gpu_resident.rs`) and positions
+/// are f32 for rendering anyway.
+pub struct GpuResident {
+    pos: wgpu::Buffer,
+    vel: wgpu::Buffer,
+    acc: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    /// Baked integrator params: kick+drift (`dt_drift = dt`) and closing kick
+    /// (`dt_drift = 0`), with the stable integrate bind groups that reference
+    /// the resident buffers.
+    bind_kd: wgpu::BindGroup,
+    bind_k: wgpu::BindGroup,
+    n: usize,
+}
+
+impl GpuResident {
+    /// Number of bodies this resident state holds.
+    pub fn len(&self) -> usize {
+        self.n
+    }
+    /// Whether it holds no bodies.
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+}
+
+/// Gathers `bodies` into a body-index `order` as f32 `vec4`s (`sel` picks pos or
+/// vel, packing mass / 0 into `.w`). Parallel — this is the resident upload.
+#[cfg(feature = "gpu")]
+fn gather_vec4(order: &[usize], bodies: &[Body], sel: fn(&Body) -> [f32; 4]) -> Vec<[f32; 4]> {
+    let mut out = vec![[0.0f32; 4]; order.len()];
+    let fill = |slot: &mut [f32; 4], &i: &usize| *slot = sel(&bodies[i]);
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        out.par_iter_mut()
+            .zip(order.par_iter())
+            .for_each(|(s, i)| fill(s, i));
+    }
+    #[cfg(not(feature = "parallel"))]
+    out.iter_mut().zip(order.iter()).for_each(|(s, i)| fill(s, i));
+    out
+}
+
+#[cfg(feature = "gpu")]
+fn pos_vec4(b: &Body) -> [f32; 4] {
+    [b.pos.x as f32, b.pos.y as f32, b.pos.z as f32, b.mass as f32]
+}
+#[cfg(feature = "gpu")]
+fn vel_vec4(b: &Body) -> [f32; 4] {
+    [b.vel.x as f32, b.vel.y as f32, b.vel.z as f32, 0.0]
+}
+
+impl GpuContext {
+    /// Create resident buffers from `bodies` (in `tree`'s Morton order) and
+    /// prime accelerations against `tree`. `dt` is baked into the integrator.
+    pub fn resident_new(&self, tree: &GpuBhTree, bodies: &[Body], dt: f64) -> GpuResident {
+        let n = bodies.len();
+        let size = (n.max(1) * std::mem::size_of::<[f32; 4]>()) as u64;
+        let storage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+
+        let pos = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("resident-pos"),
+            contents: bytemuck::cast_slice(&gather_vec4(&tree.order, bodies, pos_vec4)),
+            usage: storage,
+        });
+        let vel = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("resident-vel"),
+            contents: bytemuck::cast_slice(&gather_vec4(&tree.order, bodies, vel_vec4)),
+            usage: storage,
+        });
+        let acc = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resident-acc"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("resident-readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        // Baked integrator params + their bind groups (stable across frames —
+        // the resident buffers don't move).
+        let mk_iparams = |dt_drift: f32| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("iparams"),
+                contents: bytemuck::bytes_of(&IParams {
+                    n: n as u32,
+                    hdt: (0.5 * dt) as f32,
+                    dt_drift,
+                    _pad: 0.0,
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let iparams_kd = mk_iparams(dt as f32);
+        let iparams_k = mk_iparams(0.0);
+        let mk_bind = |iparams: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("integrate-bind"),
+                layout: &self.integrate_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: pos.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: vel.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: acc.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: iparams.as_entire_binding() },
+                ],
+            })
+        };
+        let bind_kd = mk_bind(&iparams_kd);
+        let bind_k = mk_bind(&iparams_k);
+
+        let r = GpuResident { pos, vel, acc, readback, bind_kd, bind_k, n };
+        // Prime accelerations for the first opening kick.
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.encode_force(&mut enc, tree, &r);
+        self.queue.submit(Some(enc.finish()));
+        r
+    }
+
+    /// Re-upload `bodies` into the (rebuilt) `tree`'s Morton order and re-prime
+    /// accelerations. The buffers are reused, so the integrate bind groups stay
+    /// valid. Call after rebuilding the tree (the Morton order changed).
+    pub fn resident_resync(&self, tree: &GpuBhTree, r: &GpuResident, bodies: &[Body]) {
+        if bodies.len() != r.n {
+            return; // size change is the caller's job (make a new GpuResident)
+        }
+        self.queue.write_buffer(
+            &r.pos,
+            0,
+            bytemuck::cast_slice(&gather_vec4(&tree.order, bodies, pos_vec4)),
+        );
+        self.queue.write_buffer(
+            &r.vel,
+            0,
+            bytemuck::cast_slice(&gather_vec4(&tree.order, bodies, vel_vec4)),
+        );
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.encode_force(&mut enc, tree, r);
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    /// One KDK leapfrog step, entirely on the GPU: opening half-kick + drift
+    /// (using the acceleration carried from the previous step), fresh forces
+    /// against `tree`, then the closing half-kick. One command submission.
+    pub fn resident_step(&self, tree: &GpuBhTree, r: &GpuResident) {
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.encode_integrate(&mut enc, r, &r.bind_kd); // kick + drift
+        self.encode_force(&mut enc, tree, r); // acc = force(pos)
+        self.encode_integrate(&mut enc, r, &r.bind_k); // closing kick
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    /// Read positions back in **body** order (scatter via `tree.inv_order`).
+    pub fn resident_positions(&self, tree: &GpuBhTree, r: &GpuResident) -> Vec<DVec3> {
+        self.resident_read(tree, r, &r.pos)
+    }
+
+    /// Read velocities back in **body** order.
+    pub fn resident_velocities(&self, tree: &GpuBhTree, r: &GpuResident) -> Vec<DVec3> {
+        self.resident_read(tree, r, &r.vel)
+    }
+
+    fn resident_read(&self, tree: &GpuBhTree, r: &GpuResident, src: &wgpu::Buffer) -> Vec<DVec3> {
+        let n = r.n;
+        if n == 0 {
+            return Vec::new();
+        }
+        let size = (n * std::mem::size_of::<[f32; 4]>()) as u64;
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(src, 0, &r.readback, 0, size);
+        self.queue.submit(Some(enc.finish()));
+
+        let slice = r.readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().map_err(|e| e.to_string()).unwrap();
+        let data = slice.get_mapped_range();
+        let raw: &[[f32; 4]] = bytemuck::cast_slice(&data);
+        let mut out = vec![DVec3::ZERO; n];
+        let take = |o: &mut DVec3, &k: &u32| {
+            let v = raw[k as usize];
+            *o = DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+        };
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            out.par_iter_mut()
+                .zip(tree.inv_order.par_iter())
+                .for_each(|(o, k)| take(o, k));
+        }
+        #[cfg(not(feature = "parallel"))]
+        out.iter_mut()
+            .zip(tree.inv_order.iter())
+            .for_each(|(o, k)| take(o, k));
+        drop(data);
+        r.readback.unmap();
+        out
+    }
+
+    fn encode_force(&self, enc: &mut wgpu::CommandEncoder, tree: &GpuBhTree, r: &GpuResident) {
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.bh_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: tree.node_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: r.pos.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: r.acc.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: tree.params_buf.as_entire_binding() },
+            ],
+        });
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.bh_pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups((r.n as u32).div_ceil(64), 1, 1);
+    }
+
+    fn encode_integrate(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        r: &GpuResident,
+        bind: &wgpu::BindGroup,
+    ) {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.integrate_pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.dispatch_workgroups((r.n as u32).div_ceil(64), 1, 1);
     }
 }
 

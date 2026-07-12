@@ -18,7 +18,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use barnes_hut_core::{
-    merge_within, step_block, total_energy, Body, DVec3, GpuBhTree, GpuContext, Octree,
+    merge_within, step_block, total_energy, Body, DVec3, GpuBhTree, GpuContext, GpuResident, Octree,
 };
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::Hdr;
@@ -157,6 +157,11 @@ struct GpuStepper {
     acc: Vec<DVec3>,
     tree: Option<GpuBhTree>,
     frames_since_build: u32,
+    /// GPU-resident leapfrog state, used at large N (point-cloud regime, merging
+    /// off). When `Some`, positions/velocities live in VRAM and stepping needs no
+    /// per-frame upload or acceleration readback — only a position readback for
+    /// rendering. `None` on the CPU-marshaled path (small N or merging on).
+    resident: Option<GpuResident>,
 }
 
 /// Wall-clock time the last physics step took (the `step_simulation` system),
@@ -600,6 +605,7 @@ fn handle_input(
         controls.gpu = !controls.gpu;
         stepper.acc.clear();
         stepper.tree = None;
+        stepper.resident = None;
         info!(
             "stepping → {}",
             if controls.gpu { "GPU Barnes-Hut" } else { "CPU block" }
@@ -670,6 +676,7 @@ fn handle_input(
         needs.0 = true;
         stepper.acc.clear();
         stepper.tree = None;
+        stepper.resident = None;
         // New baseline for the conservation readout (skips O(n²) energy at
         // large N so reset stays instant).
         let (e0, p0) = baseline(&sim.bodies);
@@ -770,7 +777,7 @@ fn step_simulation(
     let t0 = std::time::Instant::now();
     for _ in 0..n {
         if use_gpu {
-            gpu_step(&mut sim.bodies, &mut stepper);
+            gpu_step(&mut sim.bodies, &mut stepper, controls.merging);
         } else {
             step_block(&mut sim.bodies, DT, 4, 0.2, THETA, SOFTENING, G);
         }
@@ -780,6 +787,7 @@ fn step_simulation(
                 needs.0 = true;
                 stepper.acc.clear();
                 stepper.tree = None;
+                stepper.resident = None;
                 info!("merged {removed} bodies → {} remain", sim.bodies.len());
             }
         }
@@ -803,23 +811,104 @@ fn step_simulation(
     }
 }
 
-/// One velocity-Verlet (KDK leapfrog) step using GPU **Barnes-Hut** forces
-/// (O(n log n) — the direct-sum path is O(n²) and dies well before 1M).
-///
-/// Leapfrog is symplectic, so with correct forces it conserves energy on this
-/// softened galaxy just as well as the CPU's block-timestep integrator
-/// (measured dE/E ~1e-4 over thousands of steps) — no adaptive sub-stepping
-/// needed. It does just two GPU force evals per step, versus block stepping's
-/// ~16 sequential GPU round-trips, so GPU mode stays fast and smooth even at
-/// small N where dispatch latency, not compute, dominates.
-///
-/// The Barnes-Hut tree is *reused across frames* (temporal reuse): the CPU
-/// build is the dominant cost at large N, so we rebuild it only every
-/// `GPU_TREE_REBUILD_INTERVAL` frames (or when the body count changes) and
-/// traverse the slightly-stale tree with current positions in between —
-/// visually indistinguishable, and it amortizes the build. At interactive N the
-/// interval is 1 (rebuilt every frame; see `gpu_rebuild_interval`).
-fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper) {
+/// One GPU-forced leapfrog step. Dispatches between two paths:
+/// - **Resident** (large N, merging off): positions/velocities live in VRAM and
+///   are stepped by a GPU integrate kernel — no per-frame position upload or
+///   acceleration readback, only a position readback for rendering. This is the
+///   fast path; at 1M the per-frame cost was dominated by CPU↔GPU marshaling.
+/// - **Marshaled** (small N, or merging on): the classic path — read
+///   accelerations back and kick/drift on the CPU (f64) — so `sim.bodies` stays
+///   authoritative for merges, the ship, and inspection.
+fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper, merging: bool) {
+    // Resident state lives in the current tree's Morton order; merges (which
+    // change the body list) and small-N interactivity want CPU-authoritative
+    // bodies, so use it only in the point-cloud regime with merging off.
+    if bodies.len() > POINT_CLOUD_N && !merging {
+        gpu_step_resident(bodies, stepper);
+    } else {
+        // Leaving the resident path: pull full state (pos+vel) back to `bodies`
+        // before dropping it, so the marshaled path (and merges) see truth.
+        if stepper.resident.is_some() {
+            resident_sync_to_bodies(bodies, stepper);
+            stepper.resident = None;
+            stepper.acc.clear();
+        }
+        gpu_step_marshaled(bodies, stepper);
+    }
+}
+
+/// Copy the resident GPU state (positions and velocities) back into `bodies`
+/// (body order). Used on tree rebuilds (the Morton order changes) and when
+/// leaving the resident path.
+fn resident_sync_to_bodies(bodies: &mut [Body], stepper: &GpuStepper) {
+    if let (Some(ctx), Some(tree), Some(res)) =
+        (&stepper.ctx, &stepper.tree, &stepper.resident)
+    {
+        let p = ctx.resident_positions(tree, res);
+        let v = ctx.resident_velocities(tree, res);
+        for (b, (np, nv)) in bodies.iter_mut().zip(p.iter().zip(v.iter())) {
+            b.pos = *np;
+            b.vel = *nv;
+        }
+    }
+}
+
+/// GPU-resident leapfrog step. Rebuilds the tree on the reuse cadence (syncing
+/// state back to `bodies` first, since the new tree's Morton order differs, then
+/// re-uploading), advances one KDK step on the GPU, and reads positions back for
+/// rendering. Velocities stay in VRAM between rebuilds (nothing on this path
+/// reads `bodies.vel`: merging is off and the ship coasts at this N).
+fn gpu_step_resident(bodies: &mut [Body], stepper: &mut GpuStepper) {
+    let n = bodies.len();
+    let ctx = stepper.ctx.as_ref().expect("gpu_step without a context");
+    let n_changed = stepper
+        .tree
+        .as_ref()
+        .is_none_or(|t| t.body_count() != n)
+        || stepper.resident.is_none();
+    let stale = stepper.frames_since_build >= gpu_rebuild_interval(n);
+
+    if stale || n_changed {
+        // On a periodic rebuild the resident state is authoritative, so pull it
+        // back into `bodies` before rebuilding the tree from it.
+        if !n_changed {
+            resident_sync_to_bodies(bodies, stepper);
+        } else if let (Some(tree), Some(res)) = (&stepper.tree, &stepper.resident) {
+            // Body count changed under us (e.g. a spawned body) while velocities
+            // were resident-only. Positions are synced every frame, but recover
+            // velocities for the bodies the old resident still covers; any new
+            // body keeps the velocity already in `bodies`.
+            let v = ctx.resident_velocities(tree, res);
+            for (b, nv) in bodies.iter_mut().zip(v.iter()) {
+                b.vel = *nv;
+            }
+        }
+        let tree = ctx.build_bh_tree(bodies, gpu_theta(n), SOFTENING, G);
+        if n_changed {
+            stepper.resident = Some(ctx.resident_new(&tree, bodies, DT));
+        } else {
+            ctx.resident_resync(&tree, stepper.resident.as_ref().unwrap(), bodies);
+        }
+        stepper.tree = Some(tree);
+        stepper.frames_since_build = 0;
+    }
+    stepper.frames_since_build += 1;
+
+    let tree = stepper.tree.as_ref().unwrap();
+    let res = stepper.resident.as_ref().unwrap();
+    ctx.resident_step(tree, res);
+    // Positions back to `bodies` for rendering (velocities stay resident).
+    let p = ctx.resident_positions(tree, res);
+    for (b, np) in bodies.iter_mut().zip(p.iter()) {
+        b.pos = *np;
+    }
+}
+
+/// CPU-marshaled KDK leapfrog using GPU **Barnes-Hut** forces: read
+/// accelerations back and kick/drift on the CPU (f64). Symplectic and, with
+/// correct forces, conserves energy as well as the CPU block integrator. The
+/// tree is reused across frames (temporal reuse; see `gpu_rebuild_interval`).
+fn gpu_step_marshaled(bodies: &mut [Body], stepper: &mut GpuStepper) {
     // Rebuild the tree if stale, missing, or built for a different body count.
     // Both the reuse interval and the opening angle scale with N: at interactive
     // sizes the GPU path matches the CPU (fine theta, rebuilt every frame);
