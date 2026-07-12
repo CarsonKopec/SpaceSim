@@ -447,10 +447,15 @@ impl GpuContext {
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let mut inv_order = vec![0u32; order.len()];
+        for (k, &i) in order.iter().enumerate() {
+            inv_order[i] = k as u32;
+        }
         GpuBhTree {
             node_buf,
             params_buf,
             order,
+            inv_order,
             n: bodies.len(),
         }
     }
@@ -496,10 +501,28 @@ impl GpuContext {
         // spatially-overlapping parts of the tree — far less warp divergence and
         // far better memory coalescing than querying in arbitrary body order.
         // (x, y, z, mass) in Morton order — bucket leaves direct-sum from this.
-        for (slot, &i) in scratch.positions.iter_mut().zip(tree.order.iter()) {
+        // Gather positions into Morton order. This is a random-access gather over
+        // `bodies` (cache-bound) and, at 1M, one of the biggest per-frame costs —
+        // so run it in parallel.
+        let fill = |slot: &mut [f32; 4], &i: &usize| {
             let b = bodies[i];
             *slot = [b.pos.x as f32, b.pos.y as f32, b.pos.z as f32, b.mass as f32];
+        };
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            scratch
+                .positions
+                .par_iter_mut()
+                .zip(tree.order.par_iter())
+                .for_each(|(slot, i)| fill(slot, i));
         }
+        #[cfg(not(feature = "parallel"))]
+        scratch
+            .positions
+            .iter_mut()
+            .zip(tree.order.iter())
+            .for_each(|(slot, i)| fill(slot, i));
         let pos_buf = scratch.pos_buf.as_ref().unwrap();
         let acc_buf = scratch.acc_buf.as_ref().unwrap();
         let readback = scratch.readback.as_ref().unwrap();
@@ -554,12 +577,27 @@ impl GpuContext {
 
         let data = slice.get_mapped_range();
         let raw: &[[f32; 4]] = bytemuck::cast_slice(&data);
-        // Results are in Morton (query) order; scatter back to body order.
+        // Results come back in Morton (query) order; put them back in body order.
+        // Using the precomputed inverse permutation makes this a parallel gather
+        // (`result[i] = raw[inv_order[i]]`) — disjoint writes, no serial scatter.
         let mut result = vec![DVec3::ZERO; n];
-        for (k, &i) in tree.order.iter().enumerate() {
-            let v = raw[k];
-            result[i] = DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+        let take = |r: &mut DVec3, &k: &u32| {
+            let v = raw[k as usize];
+            *r = DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+        };
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            result
+                .par_iter_mut()
+                .zip(tree.inv_order.par_iter())
+                .for_each(|(r, k)| take(r, k));
         }
+        #[cfg(not(feature = "parallel"))]
+        result
+            .iter_mut()
+            .zip(tree.inv_order.iter())
+            .for_each(|(r, k)| take(r, k));
         drop(data);
         readback.unmap();
         result
@@ -573,6 +611,10 @@ pub struct GpuBhTree {
     node_buf: wgpu::Buffer,
     params_buf: wgpu::Buffer,
     order: Vec<usize>,
+    /// Inverse of `order`: `inv_order[body_index] = morton_position`. Lets the
+    /// per-frame scatter of results back to body order run as a *parallel
+    /// gather* (`result[i] = raw[inv_order[i]]`) instead of a serial scatter.
+    inv_order: Vec<u32>,
     n: usize,
 }
 
