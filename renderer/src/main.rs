@@ -29,6 +29,7 @@ use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 use bevy::text::FontSize;
 use bevy::window::PrimaryWindow;
 use rayon::prelude::*;
@@ -107,6 +108,11 @@ const TRAIL_MAX_N: usize = 4000;
 const POINT_CLOUD_N: usize = 50_000;
 const SPEED_COLOR_MAX: f64 = 80.0;
 const SPEED_BUCKETS: usize = 32;
+/// Per-point emissive brightness for the additively-blended point cloud. Kept
+/// modest so a lone body in the sparse outskirts is dim, but the thousands of
+/// overlapping points in the dense core *sum* (additive) into a hot glowing
+/// center — density becomes brightness for free, then bloom spreads it.
+const POINT_BRIGHTNESS: f32 = 0.55;
 
 /// The live simulation state, stepped once (or more) per frame.
 #[derive(Resource)]
@@ -387,6 +393,7 @@ fn main() {
                 update_camera,
                 update_conservation,
                 update_hud,
+                capture_screenshot,
                 maybe_exit,
                 log_perf,
             )
@@ -421,9 +428,12 @@ fn setup(
         emissive: LinearRgba::rgb(6.0, 4.5, 2.0),
         ..default()
     });
+    // Additive so overlapping points accumulate (the dense core glows), unlit so
+    // the per-vertex HDR colors pass straight through to bloom.
     let point_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         unlit: true,
+        alpha_mode: AlphaMode::Add,
         ..default()
     });
     let palette = Palette {
@@ -641,7 +651,10 @@ fn new_point_mesh(bodies: &[Body]) -> Mesh {
         .iter()
         .map(|b| {
             let c = speed_color(b.vel.length()).to_linear();
-            [c.red, c.green, c.blue, 1.0]
+            // Heavier bodies burn a little brighter; the rest rely on additive
+            // accumulation for the core glow.
+            let bright = POINT_BRIGHTNESS * (1.0 + (b.mass as f32 / 4000.0).min(3.0));
+            [c.red * bright, c.green * bright, c.blue * bright, 1.0]
         })
         .collect();
     let mut mesh = Mesh::new(PrimitiveTopology::PointList, RenderAssetUsages::default());
@@ -1339,6 +1352,30 @@ fn update_hud(
             ship.body.vel.length(),
             fmt_count(galaxy.0),
         );
+    }
+}
+
+/// Capture a PNG screenshot once, at frame `SPACESIM_SCREENSHOT_FRAME` (default
+/// 90), when `SPACESIM_SCREENSHOT=<path>` is set. Useful for capturing a moment
+/// — and for verifying visual changes headlessly.
+fn capture_screenshot(mut frames: Local<u32>, mut done: Local<bool>, mut commands: Commands) {
+    if *done {
+        return;
+    }
+    let Ok(path) = std::env::var("SPACESIM_SCREENSHOT") else {
+        return;
+    };
+    *frames += 1;
+    let target: u32 = std::env::var("SPACESIM_SCREENSHOT_FRAME")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(90);
+    if *frames >= target {
+        *done = true;
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(path.clone()));
+        info!("screenshot → {path}");
     }
 }
 

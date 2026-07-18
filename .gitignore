@@ -7,3 +7,6 @@
 # OS / editor cruft
 .DS_Store
 Thumbs.db
+
+# Screenshot scratch (SPACESIM_SCREENSHOT)
+/shots

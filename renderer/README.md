@@ -127,9 +127,12 @@ tree-build spike on rebuild frames plus the position readback for rendering.
 Rendering is not the bottleneck at these counts. Above `POINT_CLOUD_N` (50k) the
 renderer draws bodies as a single updated point-cloud mesh (one entity instead
 of N) — this doesn't raise FPS (physics is the limit) but its low ECS/memory
-footprint is what lets 100k–1M run at all. Below 50k the nicer bloom-lit spheres
-are used. Trails auto-suppress above 4k bodies, and the O(n²) energy readout
-(and its startup baseline) is skipped above 6k so large scenes load instantly.
+footprint is what lets 100k–1M run at all. The points are **additively blended
+and HDR-bright**, so overlapping points in the dense core *sum* into a hot
+glowing center (density becomes brightness) that bloom spreads — a big galaxy
+reads as a glowing disk, not a flat blob. Below 50k the nicer bloom-lit spheres
+(with motion trails) are used. Trails auto-suppress above 4k bodies, and the
+O(n²) energy readout is skipped above 6k so large scenes load instantly.
 
 ## Tuning
 
@@ -145,6 +148,8 @@ finely than the slow outer bodies.
   it live in-app with `-` / `=` (steps through presets 1.5k → 1M).
 - `SPACESIM_SCENE=<name>` — boot into a loaded scene (by file stem, e.g. `atom`).
 - `SPACESIM_SCENES=<dir>` — an extra directory to scan for `.ron` scene files.
+- `SPACESIM_SCREENSHOT=<path>` — save a PNG once (at frame
+  `SPACESIM_SCREENSHOT_FRAME`, default 90) — capture a moment, or verify visuals.
 - `SPACESIM_GPU=1` — start in GPU stepping mode (falls back to CPU if no adapter).
 - `SPACESIM_LOG_PERF=1` — bump the periodic status line (fps · ms/frame · bodies ·
   mode · steps) from every ~3 s to every 60 frames. The status line and event logs
