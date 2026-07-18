@@ -88,6 +88,31 @@ pub enum Part {
         speed: f64,
         seed: u64,
     },
+    /// A rotating disk whose stars are concentrated along **logarithmic spiral
+    /// arms** — a spiral galaxy. Each star's arm angle grows with `winding *
+    /// ln(r / inner)` (a log spiral, like real galaxies), offset onto one of
+    /// `arms` arms and scattered by `spread` radians so the arms have width.
+    /// Circular orbits around `central_mass`; `bulk` drifts the whole galaxy.
+    Spiral {
+        center: [f64; 3],
+        bulk: [f64; 3],
+        normal: [f64; 3],
+        central_mass: f64,
+        inner: f64,
+        outer: f64,
+        count: usize,
+        mass: f64,
+        /// Number of spiral arms (a grand-design spiral is 2; the Milky Way ~4).
+        arms: usize,
+        /// Tightness: arm angle = `winding * ln(r/inner)`. Larger = more tightly
+        /// wound. ~3–4 gives a galaxy-like ~1.5 turns over the disk.
+        winding: f64,
+        /// Angular half-width of an arm, in radians (arm "fuzziness").
+        spread: f64,
+        /// Vertical disk thickness (Gaussian std).
+        thickness: f64,
+        seed: u64,
+    },
 }
 
 impl Part {
@@ -234,6 +259,44 @@ impl Scene {
                     ));
                 }
             }
+            Part::Spiral {
+                center,
+                bulk,
+                normal,
+                central_mass,
+                inner,
+                outer,
+                count,
+                mass,
+                arms,
+                winding,
+                spread,
+                thickness,
+                seed,
+            } => {
+                let (u_ax, w_ax) = basis(v(*normal));
+                let n = v(*normal).normalize_or_zero();
+                let mut rng = Rng::new(*seed);
+                let arms = (*arms).max(1);
+                for _ in 0..*count {
+                    // Radius, weighted toward the inner disk (denser center).
+                    let r = *inner + (*outer - *inner) * rng.f64().powf(1.3);
+                    // Log-spiral arm angle, put on one arm, fuzzed by `spread`.
+                    let arm = (rng.f64() * arms as f64) as usize % arms;
+                    let arm_base = std::f64::consts::TAU * arm as f64 / arms as f64;
+                    let angle = arm_base + winding * (r / *inner).ln() + rng.gaussian() * *spread;
+                    let (sa, ca) = angle.sin_cos();
+                    let dir = u_ax * ca + w_ax * sa;
+                    let z = rng.gaussian() * *thickness;
+                    let speed = orbit_speed(self.g, *central_mass, r) * (0.95 + 0.05 * rng.f64());
+                    let tangent = -u_ax * sa + w_ax * ca;
+                    out.push(Body::new(
+                        v(*center) + dir * r + n * z,
+                        v(*bulk) + tangent * speed,
+                        *mass * (0.5 + rng.f64()),
+                    ));
+                }
+            }
         }
     }
 
@@ -297,6 +360,12 @@ impl Rng {
         self.0 = x;
         (x >> 11) as f64 / (1u64 << 53) as f64
     }
+    /// A standard-normal sample (Box–Muller).
+    fn gaussian(&mut self) -> f64 {
+        let u1 = self.f64().max(1e-12);
+        let u2 = self.f64();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    }
     /// Uniformly distributed unit vector on the sphere.
     fn unit_vec(&mut self) -> DVec3 {
         let z = 2.0 * self.f64() - 1.0;
@@ -338,6 +407,36 @@ mod tests {
             // Circular speed check.
             let expect = (10_000.0f64 / r).sqrt();
             assert!((b.vel.length() - expect).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn spiral_builds_a_finite_rotating_disk() {
+        let s = Scene::new()
+            .with(Part::Body { pos: [0.0; 3], vel: [0.0; 3], mass: 50_000.0 })
+            .with(Part::Spiral {
+                center: [0.0; 3],
+                bulk: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                central_mass: 50_000.0,
+                inner: 10.0,
+                outer: 60.0,
+                count: 2_000,
+                mass: 0.3,
+                arms: 3,
+                winding: 3.0,
+                spread: 0.3,
+                thickness: 1.5,
+                seed: 5,
+            });
+        let bodies = s.build();
+        assert_eq!(bodies.len(), 2_001);
+        for b in &bodies[1..] {
+            assert!(b.pos.is_finite() && b.vel.is_finite());
+            let r = b.pos.length();
+            assert!((8.0..=64.0).contains(&r), "disk radius off: {r}");
+            // Orbit is roughly in-plane and tangential (small y velocity).
+            assert!(b.vel.y.abs() < 1e-9);
         }
     }
 

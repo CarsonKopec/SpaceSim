@@ -29,6 +29,7 @@ use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll};
 use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+use bevy::camera::visibility::NoFrustumCulling;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 use bevy::text::FontSize;
 use bevy::window::PrimaryWindow;
@@ -619,6 +620,11 @@ fn spawn_representation(
             Mesh3d(mesh),
             MeshMaterial3d(palette.point_mat.clone()),
             Transform::default(),
+            // The cloud's vertices move every frame (and can drift far — an
+            // off-center or dispersing galaxy), but the mesh AABB is only
+            // computed once, so Bevy would frustum-cull the whole thing once the
+            // bodies leave that stale box. Never cull it.
+            NoFrustumCulling,
             PointCloudEntity,
         ));
         return;
