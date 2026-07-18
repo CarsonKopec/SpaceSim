@@ -114,6 +114,19 @@ const SPEED_BUCKETS: usize = 32;
 /// center — density becomes brightness for free, then bloom spreads it.
 const POINT_BRIGHTNESS: f32 = 0.55;
 
+/// Gravitational softening, scaled up with body count. The galaxy disk is a
+/// fixed size, so more bodies means a denser system — and the close-encounter
+/// force spikes in a dense system are exactly what a *fixed-dt* integrator (the
+/// GPU leapfrog) can't resolve, so it spuriously injects energy and the galaxy
+/// heats up and disperses. Larger softening caps those spikes; it's the standard
+/// collisionless-N-body remedy (matching softening to the resolution scale), and
+/// it also reads as a smoother glow at scale. Measured: ~100k needs ~2.0 to stay
+/// bound (0.6 drifts dE/E ~+2 in 12 sim-time; 2.0 ~+0.4). Below ~4k the default
+/// 0.6 keeps small scenes crisp.
+fn softening_for(n: usize) -> f64 {
+    (SOFTENING * (n as f64 / 4_000.0).powf(0.37)).clamp(SOFTENING, 4.5)
+}
+
 /// The live simulation state, stepped once (or more) per frame.
 #[derive(Resource)]
 struct Simulation {
@@ -905,7 +918,8 @@ fn step_simulation(
         if use_gpu {
             gpu_step(&mut sim.bodies, &mut stepper, controls.merging);
         } else {
-            step_block(&mut sim.bodies, DT, 4, 0.2, THETA, SOFTENING, G);
+            let soft = softening_for(sim.bodies.len());
+            step_block(&mut sim.bodies, DT, 4, 0.2, THETA, soft, G);
         }
         if controls.merging {
             let removed = merge_within(&mut sim.bodies, MERGE_DISTANCE);
@@ -924,7 +938,8 @@ fn step_simulation(
         let thrust = ship.thrust;
         let mut b = ship.body;
         let grav = if sim.bodies.len() <= SHIP_GRAVITY_MAX_N {
-            Octree::build(&sim.bodies, THETA, SOFTENING, G).acceleration_at(b.pos, None)
+            Octree::build(&sim.bodies, THETA, softening_for(sim.bodies.len()), G)
+                .acceleration_at(b.pos, None)
         } else {
             DVec3::ZERO
         };
@@ -1009,7 +1024,7 @@ fn gpu_step_resident(bodies: &mut [Body], stepper: &mut GpuStepper) {
                 b.vel = *nv;
             }
         }
-        let tree = ctx.build_bh_tree(bodies, gpu_theta(n), SOFTENING, G);
+        let tree = ctx.build_bh_tree(bodies, gpu_theta(n), softening_for(n), G);
         if n_changed {
             stepper.resident = Some(ctx.resident_new(&tree, bodies, DT));
         } else {
@@ -1050,7 +1065,7 @@ fn gpu_step_marshaled(bodies: &mut [Body], stepper: &mut GpuStepper) {
                 .ctx
                 .as_ref()
                 .expect("gpu_step without a context")
-                .build_bh_tree(bodies, gpu_theta(bodies.len()), SOFTENING, G),
+                .build_bh_tree(bodies, gpu_theta(bodies.len()), softening_for(bodies.len()), G),
         );
         stepper.frames_since_build = 0;
         stepper.acc.clear();
@@ -1601,7 +1616,7 @@ fn body_scale(mass: f64) -> f32 {
 
 /// Total energy and momentum of the body system, for the conservation HUD.
 fn energy_momentum(bodies: &[Body]) -> (f64, DVec3) {
-    let e = total_energy(bodies, SOFTENING, G);
+    let e = total_energy(bodies, softening_for(bodies.len()), G);
     let p = momentum(bodies);
     (e, p)
 }
