@@ -39,44 +39,30 @@ use std::collections::VecDeque;
 const G: f64 = 1.0;
 const SOFTENING: f64 = 0.6;
 const THETA: f64 = 0.6;
-/// Coarse opening angle used by the GPU path *only at huge N*: past ~100k a
-/// larger theta is visually indistinguishable but visits far fewer nodes per
-/// body. At interactive sizes the GPU path uses the same `THETA` as the CPU so
-/// the two modes match (see `gpu_theta`).
+// --- GPU stepping regimes. Each threshold below governs exactly one thing. ---
+/// **Force accuracy.** Coarse opening angle used only past `GPU_FINE_THETA_MAX_N`,
+/// where a tighter angle would visit too many nodes to stay real-time; at or
+/// below it the GPU uses the fine `THETA`.
 const GPU_THETA: f64 = 1.5;
-/// Frames the GPU Barnes-Hut tree is reused before rebuilding, *at huge N*. The
-/// CPU build dominates there and bodies drift little per frame, so a slightly
-/// stale tree is visually fine and amortizes the build. At interactive sizes the
-/// tree is rebuilt every frame instead (see `gpu_rebuild_interval`).
-const GPU_TREE_REBUILD_INTERVAL: u32 = 16;
-/// Below this body count the GPU path drops its large-N performance
-/// compromises (coarse theta, stale-tree reuse) so it matches the CPU path:
-/// the build and a fine-theta traverse are both cheap here.
-const GPU_ACCURATE_MAX_N: usize = 100_000;
+/// See [`GPU_THETA`].
+const GPU_FINE_THETA_MAX_N: usize = 100_000;
 
-/// GPU opening angle by body count: matches the CPU (`THETA`) at interactive
-/// sizes so the two modes agree; coarsens to `GPU_THETA` only past
-/// `GPU_ACCURATE_MAX_N`, where a tighter angle would be too slow.
+/// **Build amortization.** The GPU Barnes-Hut tree is rebuilt every this many
+/// frames and traversed with the *current* positions in between (temporal
+/// reuse). This is used at every N: positions are integrated every frame
+/// regardless, so only the forces lag a little — visually seamless — while the
+/// dominant per-frame cost (the CPU tree build + node upload) is amortized. The
+/// build is cheap at small N too, so rebuilding more often there would buy no
+/// smoothness for extra cost; a single uniform interval keeps FPS scaling with N
+/// smooth (no regime cliff).
+const GPU_TREE_REBUILD_INTERVAL: u32 = 16;
+
+/// GPU opening angle by body count — see [`GPU_THETA`].
 fn gpu_theta(n: usize) -> f64 {
-    if n <= GPU_ACCURATE_MAX_N {
+    if n <= GPU_FINE_THETA_MAX_N {
         THETA
     } else {
         GPU_THETA
-    }
-}
-
-/// How many frames the GPU tree is reused before rebuilding. Rebuild every
-/// frame only while bodies are drawn as individual spheres (`<= POINT_CLOUD_N`),
-/// where a stale tree could show on fast inner bodies — and the build is cheap
-/// there anyway. In the point-cloud regime the per-frame *build* (CPU
-/// construction + a multi-MB node-buffer upload) is the dominant cost, far more
-/// than the traverse, so reuse the tree for several frames; at that density the
-/// staleness is invisible.
-fn gpu_rebuild_interval(n: usize) -> u32 {
-    if n <= POINT_CLOUD_N {
-        1
-    } else {
-        GPU_TREE_REBUILD_INTERVAL
     }
 }
 const DT: f64 = 0.02;
@@ -98,13 +84,17 @@ const CONSERVATION_MAX_N: usize = 6000;
 /// Above this body count trails are auto-suppressed: thousands of gizmo
 /// linestrips are both a big per-frame cost and visual mush at that density.
 const TRAIL_MAX_N: usize = 4000;
-/// At or below this count bodies render as individual bloom-lit spheres; above
-/// it, they render as a single updated point cloud — one mesh instead of N ECS
-/// entities. Measured: this does *not* raise FPS (the GPU O(n²) force eval is
-/// the bottleneck at these counts, not rendering), and spheres are actually a
-/// touch faster in the interactive range — so the switch happens only past the
-/// point where per-entity ECS/memory overhead would otherwise dominate, which
-/// is what lets 100k–200k bodies run at all.
+/// **"Are individual bodies visible?"** — the line between the interactive and
+/// the at-scale regimes, governing two things that share that one question:
+/// 1. *Rendering*: at or below, each body is its own bloom-lit sphere (nicer,
+///    with trails, individually clickable); above, a single point-cloud mesh
+///    (one entity instead of N — the low ECS/memory footprint that lets 100k–1M
+///    run at all; it doesn't raise FPS, physics is the limit).
+/// 2. *GPU stepping*: above, positions/velocities stay resident in VRAM (the
+///    fast path); below, the CPU-marshaled path keeps `sim.bodies` authoritative
+///    for merges and per-body inspection. This is the *same* question — once
+///    you're looking at a point cloud you aren't inspecting individual bodies,
+///    so the resident path's f32 state and rebuild-stale velocities don't show.
 const POINT_CLOUD_N: usize = 50_000;
 const SPEED_COLOR_MAX: f64 = 80.0;
 const SPEED_BUCKETS: usize = 32;
@@ -1007,7 +997,7 @@ fn gpu_step_resident(bodies: &mut [Body], stepper: &mut GpuStepper) {
         .as_ref()
         .is_none_or(|t| t.body_count() != n)
         || stepper.resident.is_none();
-    let stale = stepper.frames_since_build >= gpu_rebuild_interval(n);
+    let stale = stepper.frames_since_build >= GPU_TREE_REBUILD_INTERVAL;
 
     if stale || n_changed {
         // On a periodic rebuild the resident state is authoritative, so pull it
@@ -1046,15 +1036,13 @@ fn gpu_step_resident(bodies: &mut [Body], stepper: &mut GpuStepper) {
 }
 
 /// CPU-marshaled KDK leapfrog using GPU **Barnes-Hut** forces: read
-/// accelerations back and kick/drift on the CPU (f64). Symplectic and, with
-/// correct forces, conserves energy as well as the CPU block integrator. The
-/// tree is reused across frames (temporal reuse; see `gpu_rebuild_interval`).
+/// accelerations back and kick/drift on the CPU (f64), keeping `bodies`
+/// authoritative for merges and inspection. Symplectic and, with correct
+/// forces, conserves energy as well as the CPU block integrator. The tree is
+/// reused across frames (`GPU_TREE_REBUILD_INTERVAL`).
 fn gpu_step_marshaled(bodies: &mut [Body], stepper: &mut GpuStepper) {
     // Rebuild the tree if stale, missing, or built for a different body count.
-    // Both the reuse interval and the opening angle scale with N: at interactive
-    // sizes the GPU path matches the CPU (fine theta, rebuilt every frame);
-    // past GPU_ACCURATE_MAX_N it coarsens/reuses for speed.
-    let stale = stepper.frames_since_build >= gpu_rebuild_interval(bodies.len());
+    let stale = stepper.frames_since_build >= GPU_TREE_REBUILD_INTERVAL;
     let mismatch = stepper
         .tree
         .as_ref()
