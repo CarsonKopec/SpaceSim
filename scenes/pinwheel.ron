@@ -1,0 +1,44 @@
+(
+    g: 1.0,
+    parts: [
+        Body(
+            pos: (0.0, 0.0, 0.0),
+            vel: (0.0, 0.0, 0.0),
+            mass: 70000.0,
+        ),
+        Shell(
+            center: (0.0, 0.0, 0.0),
+            center_mass: 70000.0,
+            radius: 11.0,
+            count: 7000,
+            mass: 0.4,
+            jitter: 0.4,
+            seed: 111,
+        ),
+        Spiral(
+            center: (0.0, 0.0, 0.0),
+            bulk: (0.0, 0.0, 0.0),
+            normal: (0.35, 0.9, 0.35),
+            central_mass: 70000.0,
+            inner: 11.0,
+            outer: 82.0,
+            count: 80000,
+            mass: 0.3,
+            arms: 2,
+            winding: 3.1,
+            spread: 0.18,
+            thickness: 1.1,
+            seed: 222,
+            halo_mass: 340000.0,
+            halo_radius: 42.0,
+            dust: 0.85,
+        ),
+    ],
+    halos: [
+        (
+            center: (0.0, 0.0, 0.0),
+            mass: 340000.0,
+            scale_radius: 42.0,
+        ),
+    ],
+)

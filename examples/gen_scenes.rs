@@ -94,20 +94,28 @@ fn main() {
             .with_halo([0.0; 3], halo_mass, halo_a)
             // Galactic center (anchors the orbits; reads as the bright core).
             .with(Part::Body { pos: [0.0; 3], vel: [0.0; 3], mass: core })
-            // Central bulge: a rounded, slowly-rotating spheroid of stars. Kept
-            // outside the softening length (r >= ~7) so the orbit speeds are
-            // valid and the inner stars don't fling out.
-            .with(Part::Shell {
+            // Central *bar* — the Milky Way is a barred spiral. A pressure-
+            // supported prolate bulge, elongated and tilted in the disk plane,
+            // slowly turning as a figure.
+            .with(Part::Bar {
                 center: [0.0; 3],
-                center_mass: core,
-                radius: 13.0,
-                count: 9_000,
+                bulk: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                central_mass: core,
+                length: 24.0,
+                width: 8.0,
+                thickness: 4.5,
+                angle: 0.5,
+                count: 11_000,
                 mass: 0.4,
-                jitter: 0.45,
+                pattern_speed: 0.18,
                 seed: 101,
+                halo_mass,
+                halo_radius: halo_a,
             })
-            // The spiral disk — the bulk of the galaxy, in crisp log-spiral arms.
-            // Orbit speeds account for the halo's enclosed mass (flat curve).
+            // The spiral disk — the bulk of the galaxy, in crisp log-spiral arms
+            // threaded by dust lanes. Orbit speeds account for the halo's
+            // enclosed mass (flat curve).
             .with(Part::Spiral {
                 center: [0.0; 3],
                 bulk: [0.0; 3],
@@ -124,8 +132,49 @@ fn main() {
                 seed: 202,
                 halo_mass,
                 halo_radius: halo_a,
+                dust: 0.75,
             });
         save(&milkyway, "milkyway");
+
+        // --- Pinwheel: a face-on grand-design two-arm spiral (an M51/M101
+        // look), in a rigid halo, with strong dust lanes. Its disk normal points
+        // at the default camera so it reads face-on on load. ---
+        let pin_core = 70_000.0;
+        let pin_halo = 340_000.0;
+        let pin_a = 42.0;
+        // Default camera looks along roughly (-sin(0.6), -sin(0.35), -cos…); a
+        // normal of (0.35, 0.9, 0.35) turns the disk to face it.
+        let pinwheel = Scene::new()
+            .with_halo([0.0; 3], pin_halo, pin_a)
+            .with(Part::Body { pos: [0.0; 3], vel: [0.0; 3], mass: pin_core })
+            .with(Part::Shell {
+                center: [0.0; 3],
+                center_mass: pin_core,
+                radius: 11.0,
+                count: 7_000,
+                mass: 0.4,
+                jitter: 0.4,
+                seed: 111,
+            })
+            .with(Part::Spiral {
+                center: [0.0; 3],
+                bulk: [0.0; 3],
+                normal: [0.35, 0.9, 0.35],
+                central_mass: pin_core,
+                inner: 11.0,
+                outer: 82.0,
+                count: 80_000,
+                mass: 0.3,
+                arms: 2,
+                winding: 3.1,
+                spread: 0.18,
+                thickness: 1.1,
+                seed: 222,
+                halo_mass: pin_halo,
+                halo_radius: pin_a,
+                dust: 0.85,
+            });
+        save(&pinwheel, "pinwheel");
 
         // --- Colliding spirals: two tilted disks on an encounter course. (A
         // rigid halo can't follow the moving galaxies, and a live one heats the
@@ -148,6 +197,7 @@ fn main() {
             seed,
             halo_mass: 0.0,
             halo_radius: 0.0,
+            dust: 0.0,
         };
         let antennae = Scene::new()
             .with(Part::Body { pos: [-55.0, 0.0, 0.0], vel: [13.0, 0.0, 4.0], mass: gm })

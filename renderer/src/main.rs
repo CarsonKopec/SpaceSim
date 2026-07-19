@@ -434,7 +434,7 @@ fn setup(
         .collect();
     let core_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.85, 0.4),
-        emissive: LinearRgba::rgb(6.0, 4.5, 2.0),
+        emissive: LinearRgba::rgb(11.0, 8.0, 3.6),
         ..default()
     });
     // Additive so overlapping points accumulate (the dense core glows), unlit so
@@ -543,7 +543,12 @@ fn setup(
     commands.spawn((
         Camera3d::default(),
         Hdr,
-        Bloom::NATURAL,
+        // A touch stronger than NATURAL so the nucleus blazes and the arms
+        // shimmer, like a long-exposure astrophoto.
+        Bloom {
+            intensity: 0.28,
+            ..Bloom::NATURAL
+        },
         // Extend the far plane so the distant starfield isn't clipped.
         Projection::from(PerspectiveProjection {
             far: 8000.0,

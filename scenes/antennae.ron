@@ -27,6 +27,7 @@
             seed: 301,
             halo_mass: 0.0,
             halo_radius: 0.0,
+            dust: 0.0,
         ),
         Spiral(
             center: (55.0, 0.0, 0.0),
@@ -44,6 +45,7 @@
             seed: 302,
             halo_mass: 0.0,
             halo_radius: 0.0,
+            dust: 0.0,
         ),
     ],
     halos: [],
