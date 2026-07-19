@@ -657,25 +657,102 @@ fn spawn_representation(
     }
 }
 
-/// Builds a `PointList` mesh with one vertex per body, colored by speed. Only
-/// positions are rewritten each frame (see `update_point_cloud`); colors are
-/// set once here, matching the sphere path.
+/// Builds a `PointList` mesh with one vertex per body, colored like a real
+/// galaxy: a warm golden bulge grading into a cooler blue-white disk, with a
+/// scattering of hot-blue O/B associations and pink H-II knots that give the
+/// spiral arms their character (see [`galaxy_star_color`]). Only positions are
+/// rewritten each frame (see `update_point_cloud`); colors are set once here —
+/// a star keeps its color as the disk evolves.
 fn new_point_mesh(bodies: &[Body]) -> Mesh {
     let positions: Vec<[f32; 3]> = bodies.iter().map(|b| dvec_to_vec3(b.pos).to_array()).collect();
-    let colors: Vec<[f32; 4]> = bodies
+    // Galactic centers: the massive "core" bodies. Stars are colored by distance
+    // to the nearest one, so a two-galaxy scene gets two warm cores. Falls back
+    // to the origin if a cloud has no massive body.
+    let cores: Vec<Vec3> = bodies
         .iter()
-        .map(|b| {
-            let c = speed_color(b.vel.length()).to_linear();
-            // Heavier bodies burn a little brighter; the rest rely on additive
-            // accumulation for the core glow.
-            let bright = POINT_BRIGHTNESS * (1.0 + (b.mass as f32 / 4000.0).min(3.0));
-            [c.red * bright, c.green * bright, c.blue * bright, 1.0]
+        .filter(|b| b.mass >= CORE_MASS_THRESHOLD)
+        .map(|b| dvec_to_vec3(b.pos))
+        .collect();
+    let colors: Vec<[f32; 4]> = positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let p = Vec3::from_array(*p);
+            if bodies[i].mass >= CORE_MASS_THRESHOLD {
+                // The core itself: a brilliant warm-white point.
+                let b = POINT_BRIGHTNESS * 4.0;
+                return [1.7 * b, 1.35 * b, 0.85 * b, 1.0];
+            }
+            let r = cores
+                .iter()
+                .map(|c| p.distance(*c))
+                .fold(f32::INFINITY, f32::min);
+            let r = if r.is_finite() { r } else { p.length() };
+            let [cr, cg, cb] = galaxy_star_color(r, hash_u64(i as u64));
+            [cr * POINT_BRIGHTNESS, cg * POINT_BRIGHTNESS, cb * POINT_BRIGHTNESS, 1.0]
         })
         .collect();
     let mut mesh = Mesh::new(PrimitiveTopology::PointList, RenderAssetUsages::default());
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh
+}
+
+/// Linear-RGB HDR color of a galaxy star at galactocentric distance `r`, with
+/// a per-star `hash` selecting its stellar population. Old, metal-rich stars
+/// dominate the bulge (warm yellow-white); the disk is a cooler main-sequence
+/// mix; and a minority of hot blue O/B stars, pink H-II regions, and orange
+/// giants are sprinkled through the disk to light up the arms. Values can exceed
+/// 1 (the point cloud is additive HDR → bloom), so the bright core blooms white.
+fn galaxy_star_color(r: f32, hash: u64) -> [f32; 3] {
+    let pop = (hash & 0xffff) as f32 / 65535.0; // population selector
+    let jit = ((hash >> 16) & 0xffff) as f32 / 65535.0; // per-star brightness jitter
+    let lerp = |a: [f32; 3], b: [f32; 3], t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    };
+
+    // Bulge weight: 1 at the center, gone by r≈20.
+    let bulge = (1.0 - r / 20.0).clamp(0.0, 1.0);
+    // The disk is a young, blue-white population — bluer toward the rim. The
+    // bulge is an old, golden one. Blend smoothly so the center is gold and the
+    // disk is blue, with no seam.
+    let disk = lerp([0.6, 0.75, 1.0], [0.4, 0.6, 1.0], (r / 75.0).clamp(0.0, 1.0));
+    let gold = [1.0, 0.75, 0.38];
+    let normal = lerp(disk, gold, bulge);
+
+    // Rare, bright populations sprinkled through the *disk* give the arms their
+    // real color: hot blue O/B associations and pink H-II star-forming knots,
+    // plus scattered orange giants. The bulge gets a few red giants.
+    let in_disk = bulge < 0.5;
+    let (mut col, mut boost) = if in_disk && pop < 0.13 {
+        ([0.33, 0.55, 1.0], 2.7) // hot blue O/B association
+    } else if in_disk && pop < 0.19 {
+        ([1.0, 0.3, 0.62], 2.9) // pink H-II / emission nebula
+    } else if in_disk && pop < 0.3 {
+        ([1.0, 0.58, 0.3], 1.3) // orange giant
+    } else if !in_disk && pop < 0.1 {
+        ([1.0, 0.52, 0.28], 1.1) // red giant in the bulge
+    } else {
+        (normal, 1.0)
+    };
+
+    // Brightness: golden bulge brightest (but not blown to white), disk moderate
+    // so dense arms read blue rather than saturating, dimming toward the rim.
+    let bright = (0.4 + 0.62 * bulge - 0.15 * (r / 90.0).clamp(0.0, 1.0)) * (0.7 + 0.6 * jit);
+    boost *= bright.max(0.12);
+    col[0] *= boost;
+    col[1] *= boost;
+    col[2] *= boost;
+    col
+}
+
+/// A cheap integer hash (splitmix64 finalizer) for per-star variety.
+fn hash_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 /// Rewrites the point cloud's vertex positions from the simulation each frame.
