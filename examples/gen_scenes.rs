@@ -122,10 +122,7 @@ fn main() {
             central_mass: gm,
             inner: 10.0,
             outer: 48.0,
-            // Kept under POINT_CLOUD_N total (two disks) so it renders as
-            // spheres via the CPU-marshaled path — the GPU-resident point-cloud
-            // path currently mis-renders a *bimodal* (two-cluster) body layout.
-            count: 22_000,
+            count: 35_000,
             mass: 0.3,
             arms: 2,
             winding: 3.8,
