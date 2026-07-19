@@ -29,6 +29,15 @@
             spread: 0.22,
             thickness: 1.4,
             seed: 202,
+            halo_mass: 400000.0,
+            halo_radius: 45.0,
+        ),
+    ],
+    halos: [
+        (
+            center: (0.0, 0.0, 0.0),
+            mass: 400000.0,
+            scale_radius: 45.0,
         ),
     ],
 )

@@ -25,6 +25,8 @@
             spread: 0.25,
             thickness: 1.3,
             seed: 301,
+            halo_mass: 0.0,
+            halo_radius: 0.0,
         ),
         Spiral(
             center: (55.0, 0.0, 0.0),
@@ -40,6 +42,9 @@
             spread: 0.25,
             thickness: 1.3,
             seed: 302,
+            halo_mass: 0.0,
+            halo_radius: 0.0,
         ),
     ],
+    halos: [],
 )

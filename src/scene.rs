@@ -21,11 +21,30 @@
 //! ```
 
 use crate::body::Body;
+use crate::halo::Halo;
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 fn v(a: [f64; 3]) -> DVec3 {
     DVec3::new(a[0], a[1], a[2])
+}
+
+/// A rigid dark-matter [`Halo`] attached to a scene. Unlike a [`Part`], a halo
+/// produces **no bodies** — it's a background force field the simulator applies
+/// on top of gravity (see [`Scene::halos`]). Sizing a disk's rotation curve to
+/// match uses the same `mass`/`scale_radius` on the [`Part::Disk`] /
+/// [`Part::Spiral`] (`halo_mass`, `halo_radius`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct HaloSpec {
+    pub center: [f64; 3],
+    pub mass: f64,
+    pub scale_radius: f64,
+}
+
+impl HaloSpec {
+    pub fn to_halo(&self) -> Halo {
+        Halo::new(v(self.center), self.mass, self.scale_radius)
+    }
 }
 
 /// One buildable component of a [`Scene`]. Orbit velocities are circular around
@@ -77,6 +96,29 @@ pub enum Part {
         count: usize,
         mass: f64,
         seed: u64,
+        /// Mass of the dark-matter [`Part::Halo`] this disk sits in, if any. When
+        /// set (with `halo_radius`), orbit speeds include the halo's enclosed
+        /// mass so the disk starts in equilibrium. Defaults to 0 (bare Kepler).
+        #[serde(default)]
+        halo_mass: f64,
+        /// Scale radius of that halo (its Plummer `a`).
+        #[serde(default)]
+        halo_radius: f64,
+    },
+    /// A live dark-matter halo: `count` equal-mass particles sampled from a
+    /// Plummer sphere (total `mass`, scale radius `scale_radius`) *in
+    /// equilibrium* — positions from the enclosed-mass profile, velocities
+    /// rejection-sampled from the Plummer distribution function — so the halo
+    /// holds its shape. Because it's made of ordinary bodies it needs no special
+    /// force handling, and being live it supplies dynamical friction (what makes
+    /// colliding galaxies actually merge). `bulk` drifts the whole halo.
+    Halo {
+        center: [f64; 3],
+        bulk: [f64; 3],
+        mass: f64,
+        scale_radius: f64,
+        count: usize,
+        seed: u64,
     },
     /// `count` bodies randomly placed in a ball of `radius` with small random
     /// velocities of magnitude up to `speed` — a diffuse cloud.
@@ -112,6 +154,13 @@ pub enum Part {
         /// Vertical disk thickness (Gaussian std).
         thickness: f64,
         seed: u64,
+        /// Mass of the dark-matter [`Part::Halo`] this disk sits in, if any (see
+        /// [`Part::Disk`]). Flattens the rotation curve; defaults to 0.
+        #[serde(default)]
+        halo_mass: f64,
+        /// Scale radius of that halo (its Plummer `a`).
+        #[serde(default)]
+        halo_radius: f64,
     },
 }
 
@@ -137,6 +186,10 @@ pub struct Scene {
     /// Gravitational constant for orbit-velocity sizing (the sim runs at G = 1).
     pub g: f64,
     pub parts: Vec<Part>,
+    /// Rigid dark-matter halos applied as background force fields (no bodies).
+    /// Defaults to empty, so older scene files without the field still load.
+    #[serde(default)]
+    pub halos: Vec<HaloSpec>,
 }
 
 impl Default for Scene {
@@ -144,6 +197,7 @@ impl Default for Scene {
         Scene {
             g: 1.0,
             parts: Vec::new(),
+            halos: Vec::new(),
         }
     }
 }
@@ -157,6 +211,21 @@ impl Scene {
     pub fn with(mut self, part: Part) -> Self {
         self.parts.push(part);
         self
+    }
+
+    /// Add a rigid dark-matter halo (builder style).
+    pub fn with_halo(mut self, center: [f64; 3], mass: f64, scale_radius: f64) -> Self {
+        self.halos.push(HaloSpec {
+            center,
+            mass,
+            scale_radius,
+        });
+        self
+    }
+
+    /// The scene's rigid halos as core [`Halo`] force fields.
+    pub fn halos(&self) -> Vec<Halo> {
+        self.halos.iter().map(HaloSpec::to_halo).collect()
     }
 
     /// Realize the scene into bodies.
@@ -221,6 +290,8 @@ impl Scene {
                 count,
                 mass,
                 seed,
+                halo_mass,
+                halo_radius,
             } => {
                 let (u, w) = basis(v(*normal));
                 let n = v(*normal).normalize_or_zero();
@@ -231,7 +302,8 @@ impl Scene {
                     let (sa, ca) = a.sin_cos();
                     let dir = u * ca + w * sa;
                     let z = (rng.f64() - 0.5) * 2.0;
-                    let speed = orbit_speed(self.g, *central_mass, r) * (0.9 + 0.1 * rng.f64());
+                    let speed = circular_speed(self.g, *central_mass, *halo_mass, *halo_radius, r)
+                        * (0.9 + 0.1 * rng.f64());
                     let tangent = -u * sa + w * ca;
                     out.push(Body::new(
                         v(*center) + dir * r + n * z,
@@ -273,6 +345,8 @@ impl Scene {
                 spread,
                 thickness,
                 seed,
+                halo_mass,
+                halo_radius,
             } => {
                 let (u_ax, w_ax) = basis(v(*normal));
                 let n = v(*normal).normalize_or_zero();
@@ -288,13 +362,53 @@ impl Scene {
                     let (sa, ca) = angle.sin_cos();
                     let dir = u_ax * ca + w_ax * sa;
                     let z = rng.gaussian() * *thickness;
-                    let speed = orbit_speed(self.g, *central_mass, r) * (0.95 + 0.05 * rng.f64());
+                    let speed = circular_speed(self.g, *central_mass, *halo_mass, *halo_radius, r)
+                        * (0.95 + 0.05 * rng.f64());
                     let tangent = -u_ax * sa + w_ax * ca;
                     out.push(Body::new(
                         v(*center) + dir * r + n * z,
                         v(*bulk) + tangent * speed,
                         *mass * (0.5 + rng.f64()),
                     ));
+                }
+            }
+            Part::Halo {
+                center,
+                bulk,
+                mass,
+                scale_radius,
+                count,
+                seed,
+            } => {
+                let a = *scale_radius;
+                let count = (*count).max(1);
+                if a <= 0.0 || *mass <= 0.0 {
+                    return;
+                }
+                let m_particle = *mass / count as f64;
+                // Velocity scale sqrt(G·M/a); escape speed at r is
+                // sqrt(2)·vscale·(1 + r²/a²)^(-1/4).
+                let vscale = (self.g * *mass / a).sqrt();
+                let mut rng = Rng::new(*seed);
+                for _ in 0..count {
+                    // Position: invert the enclosed-mass fraction X = r³/(r²+a²)^{3/2}.
+                    // Truncate at X≈0.9 (~3.7 scale radii) so no particle starts
+                    // absurdly far out and weakly bound.
+                    let x = rng.f64().clamp(1e-6, 0.90);
+                    let r = a / (x.powf(-2.0 / 3.0) - 1.0).sqrt();
+                    let pos = v(*center) + rng.unit_vec() * r;
+                    // Speed: rejection-sample q = v/v_escape from the Plummer
+                    // distribution function g(q) = q²(1−q²)^{7/2} (peak ≈ 0.092).
+                    let q = loop {
+                        let q = rng.f64();
+                        let y = rng.f64() * 0.1;
+                        if y <= q * q * (1.0 - q * q).powf(3.5) {
+                            break q;
+                        }
+                    };
+                    let v_esc = std::f64::consts::SQRT_2 * vscale * (1.0 + r * r / (a * a)).powf(-0.25);
+                    let vel = v(*bulk) + rng.unit_vec() * (q * v_esc);
+                    out.push(Body::new(pos, vel, m_particle));
                 }
             }
         }
@@ -331,6 +445,25 @@ fn orbit_speed(g: f64, center_mass: f64, radius: f64) -> f64 {
     } else {
         (g * center_mass / radius).sqrt()
     }
+}
+
+/// Mass of a Plummer sphere (total `mass`, scale radius `a`) enclosed within
+/// radius `r`: `M(<r) = mass · r³ / (r² + a²)^{3/2}`. Used to size disk orbit
+/// speeds so a disk sitting in a dark-matter halo starts in equilibrium.
+fn plummer_enclosed(mass: f64, a: f64, r: f64) -> f64 {
+    if mass <= 0.0 || a <= 0.0 || r <= 0.0 {
+        return 0.0;
+    }
+    mass * r.powi(3) / (r * r + a * a).powf(1.5)
+}
+
+/// Circular orbit speed around a central point mass plus the enclosed mass of a
+/// Plummer dark-matter halo. With no halo (`halo_mass == 0`) this is the plain
+/// Keplerian `sqrt(g·M/r)`; with a halo the extra enclosed mass flattens the
+/// rotation curve at large radius, the way a real galaxy's does.
+fn circular_speed(g: f64, central: f64, halo_mass: f64, halo_a: f64, r: f64) -> f64 {
+    let m = central + plummer_enclosed(halo_mass, halo_a, r);
+    orbit_speed(g, m, r)
 }
 
 /// Two orthonormal vectors spanning the plane perpendicular to `normal`.
@@ -428,6 +561,8 @@ mod tests {
                 spread: 0.3,
                 thickness: 1.5,
                 seed: 5,
+                halo_mass: 0.0,
+                halo_radius: 0.0,
             });
         let bodies = s.build();
         assert_eq!(bodies.len(), 2_001);
@@ -464,6 +599,8 @@ mod tests {
                 count: 500,
                 mass: 1.0,
                 seed: 3,
+                halo_mass: 0.0,
+                halo_radius: 0.0,
             })
             .with(Part::Cloud {
                 center: [0.0; 3],
@@ -476,5 +613,59 @@ mod tests {
         for b in s.build() {
             assert!(b.pos.is_finite() && b.vel.is_finite());
         }
+    }
+
+    #[test]
+    fn halo_is_a_finite_bound_plummer_sphere() {
+        let (mass, a, n) = (500_000.0, 40.0, 4_000);
+        let s = Scene::new().with(Part::Halo {
+            center: [0.0; 3],
+            bulk: [0.0; 3],
+            mass,
+            scale_radius: a,
+            count: n,
+            seed: 11,
+        });
+        let bodies = s.build();
+        assert_eq!(bodies.len(), n);
+
+        // Total mass is conserved and split evenly.
+        let total: f64 = bodies.iter().map(|b| b.mass).sum();
+        assert!((total - mass).abs() < 1.0, "halo mass off: {total}");
+
+        // Every particle is bound: its speed is below the local Plummer escape
+        // speed sqrt(2)·sqrt(GM/a)·(1+r²/a²)^(-1/4). (Equality only in the limit.)
+        let vscale = (mass / a).sqrt();
+        for b in &bodies {
+            assert!(b.pos.is_finite() && b.vel.is_finite());
+            let r = b.pos.length();
+            let v_esc = std::f64::consts::SQRT_2 * vscale * (1.0 + r * r / (a * a)).powf(-0.25);
+            assert!(b.vel.length() <= v_esc + 1e-9, "unbound halo particle");
+        }
+
+        // The half-mass radius of a Plummer sphere is ≈1.3·a; the RMS radius sits
+        // in that ballpark, confirming the sampled profile has the right scale.
+        let rms = (bodies.iter().map(|b| b.pos.length_squared()).sum::<f64>()
+            / bodies.len() as f64)
+            .sqrt();
+        assert!((a..=4.0 * a).contains(&rms), "halo scale off: rms={rms}");
+    }
+
+    #[test]
+    fn spiral_ron_without_halo_fields_still_parses() {
+        // Older scene files predate the halo fields; serde defaults must fill in.
+        let ron = r#"(
+            g: 1.0,
+            parts: [
+                Spiral(
+                    center: (0.0, 0.0, 0.0), bulk: (0.0, 0.0, 0.0),
+                    normal: (0.0, 1.0, 0.0), central_mass: 50000.0,
+                    inner: 10.0, outer: 60.0, count: 100, mass: 0.3,
+                    arms: 2, winding: 3.0, spread: 0.25, thickness: 1.2, seed: 1,
+                ),
+            ],
+        )"#;
+        let s = Scene::from_ron(ron).expect("parse legacy spiral");
+        assert_eq!(s.build().len(), 100);
     }
 }

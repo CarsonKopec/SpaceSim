@@ -16,6 +16,8 @@
             count: 4000,
             mass: 0.05,
             seed: 7,
+            halo_mass: 0.0,
+            halo_radius: 0.0,
         ),
         Ring(
             center: (0.0, 0.0, 0.0),
@@ -34,4 +36,5 @@
             normal: (0.0, 1.0, 0.3),
         ),
     ],
+    halos: [],
 )

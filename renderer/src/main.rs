@@ -19,7 +19,8 @@
 
 use barnes_hut_core::scene::Scene;
 use barnes_hut_core::{
-    merge_within, step_block, total_energy, Body, DVec3, GpuBhTree, GpuContext, GpuResident, Octree,
+    add_halo_accelerations, merge_within, step_block, step_block_with, total_energy, Body, DVec3,
+    GpuBhTree, GpuContext, GpuResident, Halo, Octree,
 };
 use std::path::PathBuf;
 use bevy::asset::RenderAssetUsages;
@@ -217,6 +218,9 @@ struct SceneLibrary {
     current: Option<usize>,
     /// Display name of the loaded scene, for the HUD.
     name: String,
+    /// Rigid dark-matter halos of the live scene, applied as background force
+    /// fields by the stepper. Empty for built-in scenarios (which have none).
+    halos: Vec<Halo>,
 }
 
 impl SceneLibrary {
@@ -235,6 +239,7 @@ impl SceneLibrary {
             Ok(scene) => {
                 self.current = Some(next);
                 self.name = name.clone();
+                self.halos = scene.halos();
                 Some((scene.build(), name))
             }
             Err(e) => {
@@ -462,12 +467,13 @@ fn setup(
             .iter()
             .position(|p| p.file_stem().is_some_and(|s| s == want.as_str()))?;
         let scene = Scene::load(&scenes.paths[idx]).ok()?;
-        Some((idx, want, scene.build()))
+        Some((idx, want, scene.halos(), scene.build()))
     }) {
-        Some((idx, name, b)) => {
+        Some((idx, name, halos, b)) => {
             scenario.0 = 0;
             scenes.current = Some(idx);
             scenes.name = name.clone();
+            scenes.halos = halos;
             info!("loaded scene '{name}' · {} bodies", b.len());
             b
         }
@@ -791,10 +797,12 @@ fn handle_input(
     if let Some(id) = switch {
         scenario.0 = id;
         scenes.current = None;
+        scenes.halos.clear();
     }
     if resized {
         scenario.0 = 1;
         scenes.current = None;
+        scenes.halos.clear();
     }
 
     // R reloads the current scene if one is live, else rebuilds the built-in.
@@ -805,6 +813,7 @@ fn handle_input(
     } else if reload_scene {
         if let Some(scene) = scenes.current.and_then(|i| Scene::load(&scenes.paths[i]).ok()) {
             sim.bodies = scene.build();
+            scenes.halos = scene.halos();
         }
     }
 
@@ -900,6 +909,7 @@ fn step_simulation(
     mut needs: ResMut<NeedsRespawn>,
     mut stepper: ResMut<GpuStepper>,
     mut perf: ResMut<PhysicsPerf>,
+    scenes: Res<SceneLibrary>,
 ) {
     let n = if controls.paused {
         u32::from(controls.single_step)
@@ -908,14 +918,15 @@ fn step_simulation(
     };
     controls.single_step = false;
     let use_gpu = controls.gpu && stepper.ctx.is_some();
+    let halos = &scenes.halos;
 
     let t0 = std::time::Instant::now();
     for _ in 0..n {
         if use_gpu {
-            gpu_step(&mut sim.bodies, &mut stepper, controls.merging);
+            gpu_step(&mut sim.bodies, &mut stepper, controls.merging, halos);
         } else {
             let soft = softening_for(sim.bodies.len());
-            step_block(&mut sim.bodies, DT, 4, 0.2, THETA, soft, G);
+            cpu_step(&mut sim.bodies, soft, halos);
         }
         if controls.merging {
             let removed = merge_within(&mut sim.bodies, MERGE_DISTANCE);
@@ -956,11 +967,37 @@ fn step_simulation(
 /// - **Marshaled** (small N, or merging on): the classic path — read
 ///   accelerations back and kick/drift on the CPU (f64) — so `sim.bodies` stays
 ///   authoritative for merges, the ship, and inspection.
-fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper, merging: bool) {
+/// CPU block-timestep step. With no halos this is the plain [`step_block`]; with
+/// halos it drives the same block scheme via [`step_block_with`], adding each
+/// rigid halo's analytic acceleration on top of the Barnes-Hut force so the disk
+/// feels the flat-rotation-curve field it was sized for.
+fn cpu_step(bodies: &mut [Body], soft: f64, halos: &[Halo]) {
+    if halos.is_empty() {
+        step_block(bodies, DT, 4, 0.2, THETA, soft, G);
+        return;
+    }
+    step_block_with(bodies, DT, 4, 0.2, soft, |b, active| {
+        let tree = Octree::build(b, THETA, soft, G);
+        active
+            .iter()
+            .map(|&i| {
+                let mut a = tree.acceleration_at(b[i].pos, Some(i));
+                for h in halos {
+                    a += h.acceleration(b[i].pos, G);
+                }
+                a
+            })
+            .collect()
+    });
+}
+
+fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper, merging: bool, halos: &[Halo]) {
     // Resident state lives in the current tree's Morton order; merges (which
     // change the body list) and small-N interactivity want CPU-authoritative
-    // bodies, so use it only in the point-cloud regime with merging off.
-    if bodies.len() > POINT_CLOUD_N && !merging {
+    // bodies, so use it only in the point-cloud regime with merging off. Halo
+    // scenes also stay off the resident path: the halo field is applied during
+    // the CPU integrate step, which the resident (GPU-integrated) path skips.
+    if bodies.len() > POINT_CLOUD_N && !merging && halos.is_empty() {
         gpu_step_resident(bodies, stepper);
     } else {
         // Leaving the resident path: pull full state (pos+vel) back to `bodies`
@@ -970,7 +1007,7 @@ fn gpu_step(bodies: &mut [Body], stepper: &mut GpuStepper, merging: bool) {
             stepper.resident = None;
             stepper.acc.clear();
         }
-        gpu_step_marshaled(bodies, stepper);
+        gpu_step_marshaled(bodies, stepper, halos);
     }
 }
 
@@ -1046,7 +1083,7 @@ fn gpu_step_resident(bodies: &mut [Body], stepper: &mut GpuStepper) {
 /// authoritative for merges and inspection. Symplectic and, with correct
 /// forces, conserves energy as well as the CPU block integrator. The tree is
 /// reused across frames (`GPU_TREE_REBUILD_INTERVAL`).
-fn gpu_step_marshaled(bodies: &mut [Body], stepper: &mut GpuStepper) {
+fn gpu_step_marshaled(bodies: &mut [Body], stepper: &mut GpuStepper, halos: &[Halo]) {
     // Rebuild the tree if stale, missing, or built for a different body count.
     let stale = stepper.frames_since_build >= GPU_TREE_REBUILD_INTERVAL;
     let mismatch = stepper
@@ -1066,12 +1103,16 @@ fn gpu_step_marshaled(bodies: &mut [Body], stepper: &mut GpuStepper) {
     }
     stepper.frames_since_build += 1;
 
+    // GPU Barnes-Hut force from the luminous bodies, plus the rigid halo field
+    // (a no-op when `halos` is empty).
     let force = |stepper: &GpuStepper, bodies: &[Body]| {
-        stepper
+        let mut acc = stepper
             .ctx
             .as_ref()
             .unwrap()
-            .accelerations_cached(stepper.tree.as_ref().unwrap(), bodies)
+            .accelerations_cached(stepper.tree.as_ref().unwrap(), bodies);
+        add_halo_accelerations(bodies, halos, G, &mut acc);
+        acc
     };
 
     if stepper.acc.len() != bodies.len() {

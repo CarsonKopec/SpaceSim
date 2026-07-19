@@ -34,6 +34,8 @@ fn main() {
                 count: 4000,
                 mass: 0.05,
                 seed: 7,
+                halo_mass: 0.0,
+                halo_radius: 0.0,
             })
             .with(Part::Ring {
                 center: [0.0; 3],
@@ -78,9 +80,18 @@ fn main() {
             });
         save(&binary, "binary");
 
-        // --- Milky Way: a barred-spiral disk with a bright central bulge. ---
+        // --- Milky Way: a barred-spiral disk with a bright central bulge,
+        // embedded in a live dark-matter halo that flattens the rotation curve
+        // and holds the disk together. ---
         let core = 80_000.0;
+        let halo_mass = 400_000.0; // ~4x the luminous mass, as in real galaxies
+        let halo_a = 45.0; // Plummer scale radius (comparable to the disk)
         let milkyway = Scene::new()
+            // Dark-matter halo: a rigid Plummer force field (not particles — a
+            // live halo pours mass into the deep central potential and heats the
+            // disk apart). Sized so the disk's rotation curve stays flat to the
+            // rim, and it holds the spiral together indefinitely.
+            .with_halo([0.0; 3], halo_mass, halo_a)
             // Galactic center (anchors the orbits; reads as the bright core).
             .with(Part::Body { pos: [0.0; 3], vel: [0.0; 3], mass: core })
             // Central bulge: a rounded, slowly-rotating spheroid of stars. Kept
@@ -96,6 +107,7 @@ fn main() {
                 seed: 101,
             })
             // The spiral disk — the bulk of the galaxy, in crisp log-spiral arms.
+            // Orbit speeds account for the halo's enclosed mass (flat curve).
             .with(Part::Spiral {
                 center: [0.0; 3],
                 bulk: [0.0; 3],
@@ -110,10 +122,15 @@ fn main() {
                 spread: 0.22,
                 thickness: 1.4,
                 seed: 202,
+                halo_mass,
+                halo_radius: halo_a,
             });
         save(&milkyway, "milkyway");
 
-        // --- Colliding spirals: two tilted disks on an encounter course. ---
+        // --- Colliding spirals: two tilted disks on an encounter course. (A
+        // rigid halo can't follow the moving galaxies, and a live one heats the
+        // disks apart, so this scene stays purely stellar for now — it already
+        // makes crisp arms and long tidal tails through first passage.) ---
         let gm = 45_000.0;
         let spiral_at = |pos: [f64; 3], vel: [f64; 3], normal: [f64; 3], seed: u64| Part::Spiral {
             center: pos,
@@ -129,6 +146,8 @@ fn main() {
             spread: 0.25,
             thickness: 1.3,
             seed,
+            halo_mass: 0.0,
+            halo_radius: 0.0,
         };
         let antennae = Scene::new()
             .with(Part::Body { pos: [-55.0, 0.0, 0.0], vel: [13.0, 0.0, 4.0], mass: gm })
